@@ -924,6 +924,25 @@ int kms_req_commit_blocking(struct kms_req *req, uint64_t *vblank_ns_out);
 
 int kms_req_commit_nonblocking(struct kms_req *req, kms_scanout_cb_t scanout_cb, void *userdata, void_callback_t destroy_cb);
 
+/**
+ * @brief Present a KMS request without blocking the calling thread on vblank.
+ *
+ * If no page flip is in flight for the target CRTC, commits immediately (falling back to
+ * a synchronous commit if a modeset is required). If a flip is already in flight, stores
+ * the request in a single pending slot, replacing and releasing any previously queued
+ * request, and commits it automatically when the in-flight page flip completes.
+ */
+int kms_req_present(struct kms_req *req, kms_scanout_cb_t scanout_cb, void *userdata, void_callback_t destroy_cb);
+
+/**
+ * @brief Validate an atomic KMS request via DRM_MODE_ATOMIC_TEST_ONLY without committing
+ * or mutating driver/builder state.
+ *
+ * @returns 0 if the atomic commit configuration is accepted by the kernel, or a positive
+ *          errno value (e.g. ENOTSUP for legacy KMS, EINVAL if rejected by the driver).
+ */
+int kms_req_test(struct kms_req *req);
+
 struct drm_connector *__next_connector(const struct drmdev *drmdev, const struct drm_connector *connector);
 
 struct drm_encoder *__next_encoder(const struct drmdev *drmdev, const struct drm_encoder *encoder);

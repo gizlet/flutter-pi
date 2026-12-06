@@ -33,6 +33,7 @@ ctest --test-dir "$build_dir" --output-on-failure
 
 "$build_dir/flutter-pi" --help > "$build_dir/help.txt" || true
 grep -q 'Run the app in release mode' "$build_dir/help.txt"
+grep -q -- '--logical-size' "$build_dir/help.txt"
 ldd "$build_dir/flutter-pi" | tee "$build_dir/ldd.txt"
 if grep -q 'not found' "$build_dir/ldd.txt"; then exit 1; fi
 strings "$build_dir/flutter-pi" > "$build_dir/strings.txt"

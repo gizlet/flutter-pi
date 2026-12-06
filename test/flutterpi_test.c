@@ -48,6 +48,9 @@ void expect_parsed_cmdline_args_matches(int argc, char **argv, bool expected_res
     TEST_ASSERT_EQUAL_BOOL(expected.dummy_display, actual.dummy_display);
     TEST_ASSERT_EQUAL_INT(expected.dummy_display_size.x, actual.dummy_display_size.x);
     TEST_ASSERT_EQUAL_INT(expected.dummy_display_size.y, actual.dummy_display_size.y);
+    TEST_ASSERT_EQUAL_BOOL(expected.has_logical_size, actual.has_logical_size);
+    TEST_ASSERT_EQUAL_INT(expected.logical_size.x, actual.logical_size.x);
+    TEST_ASSERT_EQUAL_INT(expected.logical_size.y, actual.logical_size.y);
 }
 
 static struct flutterpi_cmdline_args get_default_args() {
@@ -71,6 +74,8 @@ static struct flutterpi_cmdline_args get_default_args() {
         .desired_videomode = NULL,
         .dummy_display = false,
         .dummy_display_size = { .x = 0, .y = 0 },
+        .has_logical_size = false,
+        .logical_size = { .x = 0, .y = 0 },
     };
 }
 
@@ -227,6 +232,21 @@ void test_parse_desired_videomode_arg() {
     expect_parsed_cmdline_args_matches(4, (char *[]){ "flutter-pi", "--videomode", "1920x1080@60", BUNDLE_PATH }, true, expected);
 }
 
+void test_parse_logical_size_arg() {
+    struct flutterpi_cmdline_args expected = get_default_args();
+
+    expected.has_logical_size = true;
+    expected.logical_size = (struct vec2i){ .x = 640, .y = 480 };
+    expect_parsed_cmdline_args_matches(4, (char *[]){ "flutter-pi", "--logical-size", "640x480", BUNDLE_PATH }, true, expected);
+
+    expected = get_default_args();
+    expected.bundle_path = NULL;
+    expected.engine_argc = 0;
+    expected.engine_argv = NULL;
+    expect_parsed_cmdline_args_matches(4, (char *[]){ "flutter-pi", "--logical-size", "0x480", BUNDLE_PATH }, false, expected);
+    expect_parsed_cmdline_args_matches(4, (char *[]){ "flutter-pi", "--logical-size", "bogus", BUNDLE_PATH }, false, expected);
+}
+
 int main() {
     UNITY_BEGIN();
 
@@ -239,6 +259,7 @@ int main() {
     RUN_TEST(test_parse_engine_arg);
     RUN_TEST(test_parse_vulkan_arg);
     RUN_TEST(test_parse_desired_videomode_arg);
+    RUN_TEST(test_parse_logical_size_arg);
 
     UNITY_END();
 }

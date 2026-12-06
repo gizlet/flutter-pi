@@ -160,6 +160,7 @@ struct gstplayer {
     sd_event_source *busfd_events;
 
     bool is_live;
+    bool is_buffering;
 };
 
 #define MAX_N_PLANES 4
@@ -251,25 +252,23 @@ static void fetch_seeking(struct gstplayer *player) {
     player->info.has_seeking_info = true;
 }
 
-static void update_buffering_state(struct gstplayer *player) {
+static void update_buffering_state(
+    struct gstplayer *player,
+    int percent,
+    GstBufferingMode mode,
+    int avg_in,
+    int avg_out,
+    int64_t buffering_left
+) {
     struct buffering_state *state;
-    GstBufferingMode mode;
     GstQuery *query;
-    gboolean ok, busy;
-    int64_t start, stop, buffering_left;
-    int n_ranges, percent, avg_in, avg_out;
+    gboolean ok;
+    int64_t start, stop;
+    int n_ranges;
 
     query = gst_query_new_buffering(GST_FORMAT_TIME);
     ok = gst_element_query(player->pipeline, query);
-    if (ok == FALSE) {
-        LOG_ERROR("Could not query buffering state. (gst_element_query)\n");
-        goto fail_unref_query;
-    }
-
-    gst_query_parse_buffering_percent(query, &busy, &percent);
-    gst_query_parse_buffering_stats(query, &mode, &avg_in, &avg_out, &buffering_left);
-
-    n_ranges = (int) gst_query_get_n_buffering_ranges(query);
+    n_ranges = ok ? (int) gst_query_get_n_buffering_ranges(query) : 0;
 
     state = malloc(sizeof(*state) + n_ranges * sizeof(struct buffering_range));
     if (state == NULL) {
@@ -321,7 +320,7 @@ static int apply_playback_state(struct gstplayer *player) {
     double desired_rate;
     int64_t position;
 
-    desired_state = player->playpause_state == kPlaying ? GST_STATE_PLAYING : GST_STATE_PAUSED; /* use GST_STATE_PAUSED if we're stepping */
+    desired_state = player->playpause_state == kPlaying && !player->is_buffering ? GST_STATE_PLAYING : GST_STATE_PAUSED;
 
     /// Use 1.0 if we're stepping, otherwise use the stored playback rate for the current direction.
     if (player->playpause_state == kStepping) {
@@ -523,11 +522,14 @@ static void on_bus_message(struct gstplayer *player, GstMessage *msg) {
                 GST_TIME_ARGS(buffering_left * GST_MSECOND)
             );
 
-            /// TODO: GST_MESSAGE_BUFFERING is only emitted when we actually need to wait on some buffering till we can resume the playback.
-            /// However, the info we send to the callback also contains information on the buffered video ranges.
-            /// That information is constantly changing, but we only notify the player about it when we actively wait for the buffer to be filled.
+            if (!player->is_live && mode != GST_BUFFERING_LIVE && player->is_buffering != (percent < 100)) {
+                player->is_buffering = percent < 100;
+                if (player->playpause_state == kPlaying) {
+                    apply_playback_state(player);
+                }
+            }
             DEBUG_TRACE_BEGIN(player, "update_buffering_state");
-            update_buffering_state(player);
+            update_buffering_state(player, percent, mode, avg_in, avg_out, buffering_left);
             DEBUG_TRACE_END(player, "update_buffering_state");
 
             break;
@@ -1005,6 +1007,7 @@ static void maybe_deinit(struct gstplayer *player) {
         gst_object_unref(GST_OBJECT(player->pipeline));
         player->pipeline = NULL;
     }
+    player->is_buffering = false;
 }
 
 DEFINE_LOCK_OPS(gstplayer, lock)
@@ -1098,6 +1101,7 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     player->bus = NULL;
     player->busfd_events = NULL;
     player->is_live = false;
+    player->is_buffering = false;
     return player;
 
     //fail_deinit_error_notifier:

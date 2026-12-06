@@ -39,6 +39,9 @@ option(TRY_BUILD_GSTREAMER_AUDIO_PLAYER_PLUGIN "Don't throw an error if the gstr
 option(BUILD_SENTRY_PLUGIN "Include the sentry plugin in the finished binary. Allows for crash reporting to sentry.io." OFF)
 
 option(BUILD_CHARSET_CONVERTER_PLUGIN "Include the charset converter plugin in the finished binary." OFF)
+option(BUILD_GIZLET_INPUT_PLUGIN "Include the gizlet/input gamepad plugin in the finished binary." OFF)
+set(GIZLET_DEVICE_INPUT_LIB "" CACHE FILEPATH "Path to libgizlet_device_input.a for BUILD_GIZLET_INPUT_PLUGIN.")
+set(GIZLET_DEVICE_INPUT_INCLUDE_DIR "" CACHE PATH "Include directory containing gizlet_device_input.h.")
 option(ENABLE_OPENGL "Build with EGL/OpenGL rendering support." ON)
 option(TRY_ENABLE_OPENGL "Don't throw an error if EGL/OpenGL aren't found, instead just build without EGL/OpenGL support in that case." ON)
 option(ENABLE_VULKAN "Build with Vulkan rendering support." OFF)
@@ -144,6 +147,8 @@ add_library(
   src/tracer.c
   src/dmabuf_surface.c
   src/frame_scheduler.c
+  src/gizlet_config.c
+  src/gizlet_perf.c
   src/window.c
   src/dummy_render_surface.c
   src/plugins/services.c
@@ -378,6 +383,19 @@ endif()
 if (BUILD_CHARSET_CONVERTER_PLUGIN)
   target_sources(flutterpi_module PRIVATE src/plugins/charset_converter.c)
 endif()
+
+if (BUILD_GIZLET_INPUT_PLUGIN)
+  if (NOT GIZLET_DEVICE_INPUT_LIB OR NOT EXISTS "${GIZLET_DEVICE_INPUT_LIB}")
+    message(FATAL_ERROR "BUILD_GIZLET_INPUT_PLUGIN=ON requires GIZLET_DEVICE_INPUT_LIB to point to an existing libgizlet_device_input.a")
+  endif()
+  if (NOT GIZLET_DEVICE_INPUT_INCLUDE_DIR OR NOT EXISTS "${GIZLET_DEVICE_INPUT_INCLUDE_DIR}/gizlet_device_input.h")
+    message(FATAL_ERROR "BUILD_GIZLET_INPUT_PLUGIN=ON requires GIZLET_DEVICE_INPUT_INCLUDE_DIR containing gizlet_device_input.h")
+  endif()
+  target_sources(flutterpi_module PRIVATE src/plugins/gizlet_input.c)
+  target_include_directories(flutterpi_module PRIVATE "${GIZLET_DEVICE_INPUT_INCLUDE_DIR}")
+  target_link_libraries(flutterpi_module PUBLIC "${GIZLET_DEVICE_INPUT_LIB}")
+endif()
+message(STATUS "Gizlet input plugin .... ${BUILD_GIZLET_INPUT_PLUGIN}")
 
 # Sentry Plugin
 set(HAVE_BUNDLED_CRASHPAD_HANDLER OFF)

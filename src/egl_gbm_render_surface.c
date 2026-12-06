@@ -14,6 +14,7 @@
 #include <stdlib.h>
 
 #include "egl.h"
+#include "gizlet_perf.h"
 #include "gl_renderer.h"
 #include "gles.h"
 #include "modesetting.h"
@@ -627,16 +628,28 @@ static int egl_gbm_render_surface_queue_present(struct render_surface *s, const 
         locked_fb_unrefp(&egl_surface->locked_front_fb);
     }
 
-    assert(gbm_surface_has_free_buffers(egl_surface->gbm_surface));
+    if (!gbm_surface_has_free_buffers(egl_surface->gbm_surface)) {
+        LOG_ERROR("No free GBM buffers available before eglSwapBuffers.\n");
+        ok = EBUSY;
+        goto fail_unlock;
+    }
 
     // create the in fence here
+    uint64_t swap_start_ns = gizlet_perf_enabled() ? gizlet_perf_now_ns() : 0;
     TRACER_BEGIN(s->surface.tracer, "eglSwapBuffers");
     egl_ok = eglSwapBuffers(egl_surface->egl_display, egl_surface->egl_surface);
     TRACER_END(s->surface.tracer, "eglSwapBuffers");
+    if (swap_start_ns != 0) {
+        uint64_t swap_end_ns = gizlet_perf_now_ns();
+        if (swap_end_ns >= swap_start_ns) {
+            gizlet_perf_record_swap(swap_end_ns - swap_start_ns);
+        }
+    }
 
     if (egl_ok != EGL_TRUE) {
         LOG_EGL_ERROR(eglGetError(), "Couldn't flush rendering. eglSwapBuffers");
-        return EIO;
+        ok = EIO;
+        goto fail_unlock;
     }
 
     TRACER_BEGIN(s->surface.tracer, "gbm_surface_lock_front_buffer");

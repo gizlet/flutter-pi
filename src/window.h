@@ -24,7 +24,9 @@ struct frame_scheduler;
 struct fl_layer_composition;
 
 struct view_geometry {
-    struct vec2f view_size, display_size;
+    struct vec2f view_size, surface_size, display_size;
+    struct aa_rect presentation_rect;
+    struct mat3f surface_transform;
     struct mat3f display_to_view_transform;
     struct mat3f view_to_display_transform;
     double device_pixel_ratio;
@@ -105,6 +107,17 @@ MUST_CHECK struct window *dummy_window_new(
  * @return int Zero if successful, errno-code otherwise.
  */
 int window_push_composition(struct window *window, struct fl_layer_composition *composition);
+
+/**
+ * @brief Optionally configure a logical render resolution smaller than (or different from)
+ * the physical display mode. When scaling is required on a KMS window, probes DRM atomic
+ * scaling support first and falls back to native resolution if unsupported.
+ *
+ * Must be called before the render surface is created.
+ *
+ * @return true if the logical size was applied, false if kept at native resolution.
+ */
+bool window_configure_logical_size(struct window *window, struct vec2i logical_size);
 
 /**
  * @brief Get the current view geometry of this window.

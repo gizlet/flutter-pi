@@ -26,6 +26,7 @@
 #include "dummy_render_surface.h"
 #include "flutter-pi.h"
 #include "frame_scheduler.h"
+#include "gizlet_config.h"
 #include "modesetting.h"
 #include "notifier_listener.h"
 #include "pixel_format.h"
@@ -331,8 +332,12 @@ static int compositor_push_fl_layers(struct compositor *compositor, size_t n_fl_
             // It'll also read the did_update field and not update the surface revision in that case.
             render_surface_queue_present(CAST_RENDER_SURFACE(layer->surface), fl_layer->backing_store);
 
+            struct view_geometry geometry = window_get_view_geometry(compositor->main_window);
+            struct aa_rect raw_rect =
+                AA_RECT_FROM_COORDS(fl_layer->offset.x, fl_layer->offset.y, fl_layer->size.width, fl_layer->size.height);
+
             layer->props.is_aa_rect = true;
-            layer->props.aa_rect = AA_RECT_FROM_COORDS(fl_layer->offset.y, fl_layer->offset.y, fl_layer->size.width, fl_layer->size.height);
+            layer->props.aa_rect = gizlet_map_layer_rect_to_display(raw_rect, geometry.surface_size, geometry.presentation_rect);
             layer->props.quad = get_quad(layer->props.aa_rect);
             layer->props.opacity = 1.0;
             layer->props.rotation = 0.0;
