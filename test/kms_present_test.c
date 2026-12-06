@@ -28,6 +28,15 @@ struct mock_drm_state {
     int rm_fb_calls;
     int gem_close_calls;
 
+    int last_prime_to_handle_fd;
+    int last_add_fb2_fd;
+    int last_rm_fb_fd;
+    int last_gem_close_fd;
+
+    int prop_adds;
+    uint32_t prop_ids[64];
+    uint64_t prop_values[64];
+
     uint32_t last_commit_flags;
     uint32_t last_test_flags;
     uint32_t last_add_fb2_fourcc;
@@ -66,8 +75,11 @@ static void mock_drmModeAtomicFree(drmModeAtomicReqPtr req) {
 static int mock_drmModeAtomicAddProperty(drmModeAtomicReqPtr req, uint32_t object_id, uint32_t property_id, uint64_t value) {
     (void) req;
     (void) object_id;
-    (void) property_id;
-    (void) value;
+    if (g_mock.prop_adds < 64) {
+        g_mock.prop_ids[g_mock.prop_adds] = property_id;
+        g_mock.prop_values[g_mock.prop_adds] = value;
+    }
+    g_mock.prop_adds++;
     return 1;
 }
 
@@ -142,7 +154,7 @@ static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
 }
 
 static int mock_drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
-    (void) fd;
+    g_mock.last_prime_to_handle_fd = fd;
     g_mock.prime_to_handle_calls++;
     if (prime_fd < 0) {
         errno = EBADF;
@@ -164,13 +176,13 @@ static int mock_drmModeAddFB2(
     uint32_t *buf_id,
     uint32_t flags
 ) {
-    (void) fd;
     (void) width;
     (void) height;
     (void) bo_handles;
     (void) pitches;
     (void) offsets;
     (void) flags;
+    g_mock.last_add_fb2_fd = fd;
     g_mock.add_fb2_calls++;
     g_mock.last_add_fb2_fourcc = pixel_format;
     if (g_mock.add_fb2_error != 0) {
@@ -182,17 +194,17 @@ static int mock_drmModeAddFB2(
 }
 
 static int mock_drmModeRmFB(int fd, uint32_t bufferId) {
-    (void) fd;
+    g_mock.last_rm_fb_fd = fd;
     g_mock.rm_fb_calls++;
     g_mock.last_rm_fb_id = bufferId;
     return 0;
 }
 
 static int mock_ioctl(int fd, unsigned long request, void *arg) {
-    (void) fd;
     if (request == DRM_IOCTL_GEM_CLOSE) {
         struct drm_gem_close *req = arg;
         (void) req;
+        g_mock.last_gem_close_fd = fd;
         g_mock.gem_close_calls++;
         return 0;
     }
@@ -243,8 +255,10 @@ static struct drmdev *create_fake_drmdev(void) {
     TEST_ASSERT_NOT_NULL(dev);
 
     pthread_mutex_init(&dev->mutex, NULL);
+    pthread_mutex_init(&dev->prime_import_mutex, NULL);
     dev->n_refs = REFCOUNT_INIT_1;
     dev->fd = dup(0);
+    dev->prime_import_fd = dup(0);
     dev->master_fd = 42;
     dev->event_fd = -1;
     dev->supports_atomic_modesetting = true;
@@ -299,9 +313,13 @@ static void destroy_fake_drmdev(struct drmdev *dev) {
         drm_mode_blob_destroy(dev->crtcs[0].committed_state.mode_blob);
     }
     close(dev->fd);
+    if (dev->prime_import_fd >= 0) {
+        close(dev->prime_import_fd);
+    }
     free(dev->planes);
     free(dev->crtcs);
     free(dev->connectors);
+    pthread_mutex_destroy(&dev->prime_import_mutex);
     pthread_mutex_destroy(&dev->mutex);
     free(dev);
 }
@@ -596,11 +614,17 @@ static void test_dmabuf_fourcc_fb_and_dedup_gem_close(void) {
     TEST_ASSERT_EQUAL_INT(2, g_mock.prime_to_handle_calls);
     TEST_ASSERT_EQUAL_INT(1, g_mock.add_fb2_calls);
     TEST_ASSERT_EQUAL_UINT32(DRM_FORMAT_NV12, g_mock.last_add_fb2_fourcc);
+    // Dedicated prime_import_fd must be used instead of Mesa/GBM's shared dev->fd.
+    TEST_ASSERT_NOT_EQUAL_INT(dev->fd, dev->prime_import_fd);
+    TEST_ASSERT_EQUAL_INT(dev->prime_import_fd, g_mock.last_prime_to_handle_fd);
+    TEST_ASSERT_EQUAL_INT(dev->prime_import_fd, g_mock.last_add_fb2_fd);
+    TEST_ASSERT_EQUAL_INT(dev->prime_import_fd, g_mock.last_gem_close_fd);
     // Deduplicated GEM handle must be closed exactly once, not twice.
     TEST_ASSERT_EQUAL_INT(1, g_mock.gem_close_calls);
 
     TEST_ASSERT_EQUAL_INT(0, drmdev_rm_fb_raw(dev, fb_id));
     TEST_ASSERT_EQUAL_INT(1, g_mock.rm_fb_calls);
+    TEST_ASSERT_EQUAL_INT(dev->prime_import_fd, g_mock.last_rm_fb_fd);
     TEST_ASSERT_EQUAL_UINT32(fb_id, g_mock.last_rm_fb_id);
 
     // Distinct plane fds close both handles even when drmModeAddFB2 fails.
@@ -676,6 +700,87 @@ static void test_raw_drm_format_overlay_plane_allocation(void) {
     destroy_fake_drmdev(dev);
 }
 
+static bool mock_has_prop(uint32_t prop_id, uint64_t value) {
+    int count = g_mock.prop_adds < 64 ? g_mock.prop_adds : 64;
+    for (int i = 0; i < count; i++) {
+        if (g_mock.prop_ids[i] == prop_id && g_mock.prop_values[i] == value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_color_encoding_and_range_properties(void) {
+    struct drmdev *dev = create_fake_drmdev();
+    dev->planes[0].supported_drm_formats = (uint32_t[]){ DRM_FORMAT_NV12 };
+    dev->planes[0].n_supported_drm_formats = 1;
+    dev->planes[0].ids.color_encoding = 350;
+    dev->planes[0].ids.color_range = 351;
+    dev->planes[0].has_color_encoding = true;
+    dev->planes[0].supported_color_encodings[kBt601_DrmColorEncoding] = true;
+    dev->planes[0].color_encoding_values[kBt601_DrmColorEncoding] = 0;
+    dev->planes[0].supported_color_encodings[kBt709_DrmColorEncoding] = true;
+    dev->planes[0].color_encoding_values[kBt709_DrmColorEncoding] = 1;
+    dev->planes[0].has_color_range = true;
+    dev->planes[0].supported_color_ranges[kLimited_DrmColorRange] = true;
+    dev->planes[0].color_range_values[kLimited_DrmColorRange] = 0;
+
+    // Supported BT.709 + Limited range sets atomic properties cleanly.
+    g_mock.prop_adds = 0;
+    struct kms_req_builder *builder = drmdev_create_request_builder(dev, 20);
+    TEST_ASSERT_NOT_NULL(builder);
+    struct kms_fb_layer bt709_layer = {
+        .drm_fb_id = 88,
+        .format = PIXFMT_XRGB8888,
+        .has_drm_format = true,
+        .drm_format = DRM_FORMAT_NV12,
+        .src_w = 1280 << 16,
+        .src_h = 720 << 16,
+        .dst_w = 1024,
+        .dst_h = 576,
+        .has_color_encoding = true,
+        .color_encoding = kBt709_DrmColorEncoding,
+        .has_color_range = true,
+        .color_range = kLimited_DrmColorRange,
+    };
+    struct fb_counter f = { 0 };
+    TEST_ASSERT_EQUAL_INT(0, kms_req_builder_push_fb_layer(builder, &bt709_layer, on_fb_release, NULL, &f, NULL));
+    TEST_ASSERT_TRUE(mock_has_prop(350, 1));
+    TEST_ASSERT_TRUE(mock_has_prop(351, 0));
+    kms_req_builder_unref(builder);
+    TEST_ASSERT_EQUAL_INT(1, f.released);
+
+    // Unsupported BT.2020 must fail with ENOTSUP so caller falls back to EGL.
+    builder = drmdev_create_request_builder(dev, 20);
+    TEST_ASSERT_NOT_NULL(builder);
+    struct kms_fb_layer bt2020_layer = bt709_layer;
+    bt2020_layer.color_encoding = kBt2020_DrmColorEncoding;
+    TEST_ASSERT_EQUAL_INT(ENOTSUP, kms_req_builder_push_fb_layer(builder, &bt2020_layer, on_fb_release, NULL, &f, NULL));
+    kms_req_builder_unref(builder);
+
+    // Unsupported Full Range must also fail with ENOTSUP.
+    builder = drmdev_create_request_builder(dev, 20);
+    TEST_ASSERT_NOT_NULL(builder);
+    struct kms_fb_layer full_range_layer = bt709_layer;
+    full_range_layer.color_range = kFull_DrmColorRange;
+    TEST_ASSERT_EQUAL_INT(ENOTSUP, kms_req_builder_push_fb_layer(builder, &full_range_layer, on_fb_release, NULL, &f, NULL));
+    kms_req_builder_unref(builder);
+
+    // Plane without COLOR_ENCODING/COLOR_RANGE still accepts default BT.601 + Limited.
+    dev->planes[0].has_color_encoding = false;
+    dev->planes[0].has_color_range = false;
+    builder = drmdev_create_request_builder(dev, 20);
+    TEST_ASSERT_NOT_NULL(builder);
+    struct kms_fb_layer bt601_layer = bt709_layer;
+    bt601_layer.color_encoding = kBt601_DrmColorEncoding;
+    bt601_layer.color_range = kLimited_DrmColorRange;
+    TEST_ASSERT_EQUAL_INT(0, kms_req_builder_push_fb_layer(builder, &bt601_layer, on_fb_release, NULL, &f, NULL));
+    kms_req_builder_unref(builder);
+    TEST_ASSERT_EQUAL_INT(2, f.released);
+
+    destroy_fake_drmdev(dev);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_modeset_runs_synchronously_then_nonblocking);
@@ -685,5 +790,6 @@ int main(void) {
     RUN_TEST(test_suspend_releases_inflight_req_on_poll_timeout);
     RUN_TEST(test_dmabuf_fourcc_fb_and_dedup_gem_close);
     RUN_TEST(test_raw_drm_format_overlay_plane_allocation);
+    RUN_TEST(test_color_encoding_and_range_properties);
     return UNITY_END();
 }

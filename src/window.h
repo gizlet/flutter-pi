@@ -194,6 +194,10 @@ int window_present_video_overlay(
     bool has_modifier,
     uint64_t modifier,
     struct vec2i src_size,
+    bool has_color_encoding,
+    enum drm_color_encoding color_encoding,
+    bool has_color_range,
+    enum drm_color_range color_range,
     kms_fb_release_cb_t release_cb,
     void *userdata
 );

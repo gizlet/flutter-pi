@@ -197,6 +197,10 @@ struct window {
         bool video_overlay_presenting;
         uint32_t video_overlay_format;
         struct vec2i video_overlay_src_size;
+        bool video_overlay_has_color_encoding;
+        enum drm_color_encoding video_overlay_color_encoding;
+        bool video_overlay_has_color_range;
+        enum drm_color_range video_overlay_color_range;
     } kms;
 
     /**
@@ -2117,6 +2121,8 @@ void window_set_video_overlay_owner(struct window *window, void *owner, bool act
             window->kms.video_overlay_presenting = false;
             window->kms.video_overlay_format = 0;
             window->kms.video_overlay_src_size = VEC2I(0, 0);
+            window->kms.video_overlay_has_color_encoding = false;
+            window->kms.video_overlay_has_color_range = false;
         }
     } else if (window->kms.video_overlay_owner == owner) {
         bool was_presenting = window->kms.video_overlay_presenting;
@@ -2124,6 +2130,8 @@ void window_set_video_overlay_owner(struct window *window, void *owner, bool act
         window->kms.video_overlay_presenting = false;
         window->kms.video_overlay_format = 0;
         window->kms.video_overlay_src_size = VEC2I(0, 0);
+        window->kms.video_overlay_has_color_encoding = false;
+        window->kms.video_overlay_has_color_range = false;
 
         if (was_presenting && window->kms.drmdev != NULL && window->composition != NULL) {
             struct fl_layer_composition *comp = fl_layer_composition_ref(window->composition);
@@ -2142,6 +2150,10 @@ int window_present_video_overlay(
     bool has_modifier,
     uint64_t modifier,
     struct vec2i src_size,
+    bool has_color_encoding,
+    enum drm_color_encoding color_encoding,
+    bool has_color_range,
+    enum drm_color_range color_range,
     kms_fb_release_cb_t release_cb,
     void *userdata
 ) {
@@ -2221,6 +2233,10 @@ int window_present_video_overlay(
             .enforce_rotation = false,
             .has_in_fence_fd = false,
             .in_fence_fd = 0,
+            .has_color_encoding = has_color_encoding,
+            .color_encoding = color_encoding,
+            .has_color_range = has_color_range,
+            .color_range = color_range,
         },
         release_cb,
         NULL,
@@ -2241,7 +2257,11 @@ int window_present_video_overlay(
     }
 
     bool needs_probe = !window->kms.video_overlay_presenting || window->kms.video_overlay_format != drm_format ||
-                       window->kms.video_overlay_src_size.x != src_size.x || window->kms.video_overlay_src_size.y != src_size.y;
+                       window->kms.video_overlay_src_size.x != src_size.x || window->kms.video_overlay_src_size.y != src_size.y ||
+                       window->kms.video_overlay_has_color_encoding != has_color_encoding ||
+                       (has_color_encoding && window->kms.video_overlay_color_encoding != color_encoding) ||
+                       window->kms.video_overlay_has_color_range != has_color_range ||
+                       (has_color_range && window->kms.video_overlay_color_range != color_range);
     if (needs_probe) {
         int test_ok = kms_req_test(req);
         if (test_ok != 0) {
@@ -2273,6 +2293,10 @@ int window_present_video_overlay(
     window->kms.video_overlay_presenting = true;
     window->kms.video_overlay_format = drm_format;
     window->kms.video_overlay_src_size = src_size;
+    window->kms.video_overlay_has_color_encoding = has_color_encoding;
+    window->kms.video_overlay_color_encoding = color_encoding;
+    window->kms.video_overlay_has_color_range = has_color_range;
+    window->kms.video_overlay_color_range = color_range;
 
     window_unlock(window);
     kms_req_unref(req);
@@ -2283,6 +2307,8 @@ fail_restore_unlock:
         window->kms.video_overlay_presenting = false;
         window->kms.video_overlay_format = 0;
         window->kms.video_overlay_src_size = VEC2I(0, 0);
+        window->kms.video_overlay_has_color_encoding = false;
+        window->kms.video_overlay_has_color_range = false;
         if (window->composition != NULL) {
             struct fl_layer_composition *comp = fl_layer_composition_ref(window->composition);
             kms_window_push_composition_locked(window, comp);

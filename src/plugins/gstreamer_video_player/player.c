@@ -165,7 +165,8 @@ struct gstplayer {
     bool is_buffering;
     atomic_bool fullscreen_overlay;
     atomic_bool overlay_failed;
-    GstSample *last_overlay_sample;
+    GstSample *last_sample;
+    bool last_sample_was_overlay;
 };
 
 #define MAX_N_PLANES 4
@@ -786,15 +787,17 @@ static void on_appsink_eos(GstAppSink *appsink, void *userdata) {
     }
 }
 
-static void set_last_overlay_sample(struct gstplayer *player, GstSample *sample) {
+static void set_last_sample(struct gstplayer *player, GstSample *sample, bool was_overlay) {
     GstSample *prev;
 
     lock(player);
-    prev = player->last_overlay_sample;
-    if (sample != NULL && atomic_load(&player->fullscreen_overlay)) {
-        player->last_overlay_sample = gst_sample_ref(sample);
+    prev = player->last_sample;
+    if (sample != NULL) {
+        player->last_sample = gst_sample_ref(sample);
+        player->last_sample_was_overlay = was_overlay;
     } else {
-        player->last_overlay_sample = NULL;
+        player->last_sample = NULL;
+        player->last_sample_was_overlay = false;
     }
     unlock(player);
 
@@ -803,15 +806,25 @@ static void set_last_overlay_sample(struct gstplayer *player, GstSample *sample)
     }
 }
 
-static GstSample *take_last_overlay_sample(struct gstplayer *player) {
+static GstSample *get_last_sample(struct gstplayer *player, bool *was_overlay_out) {
     GstSample *sample;
 
     lock(player);
-    sample = player->last_overlay_sample;
-    player->last_overlay_sample = NULL;
+    sample = player->last_sample != NULL ? gst_sample_ref(player->last_sample) : NULL;
+    if (was_overlay_out != NULL) {
+        *was_overlay_out = player->last_sample_was_overlay;
+    }
     unlock(player);
 
     return sample;
+}
+
+static void mark_last_sample_overlay_state(struct gstplayer *player, GstSample *sample, bool was_overlay) {
+    lock(player);
+    if (player->last_sample == sample) {
+        player->last_sample_was_overlay = was_overlay;
+    }
+    unlock(player);
 }
 
 static void present_video_sample(struct gstplayer *player, GstSample *sample) {
@@ -822,18 +835,17 @@ static void present_video_sample(struct gstplayer *player, GstSample *sample) {
         if (window != NULL) {
             int ok = frame_present_drm_overlay(window, player, sample, info);
             if (ok == 0) {
-                set_last_overlay_sample(player, sample);
+                set_last_sample(player, sample, true);
                 return;
             }
             if (ok != ECANCELED && ok != EAGAIN) {
                 atomic_store(&player->overlay_failed, true);
-                set_last_overlay_sample(player, NULL);
                 window_set_video_overlay_owner(window, player, false);
             }
         }
     }
 
-    set_last_overlay_sample(player, NULL);
+    set_last_sample(player, sample, false);
     struct video_frame *frame = frame_new(player->frame_interface, sample, info);
     if (frame != NULL) {
         texture_push_frame(
@@ -1131,9 +1143,10 @@ static void disable_fullscreen_overlay(struct gstplayer *player, bool publish_la
         window_set_video_overlay_owner(window, player, false);
     }
 
-    GstSample *last = take_last_overlay_sample(player);
+    bool was_overlay = false;
+    GstSample *last = get_last_sample(player, &was_overlay);
     if (last != NULL) {
-        if (publish_last_sample && player->frame_interface != NULL && player->texture != NULL) {
+        if (publish_last_sample && was_overlay && player->frame_interface != NULL && player->texture != NULL) {
             struct video_frame *frame = frame_new(player->frame_interface, last, NULL);
             if (frame != NULL) {
                 texture_push_frame(
@@ -1144,6 +1157,7 @@ static void disable_fullscreen_overlay(struct gstplayer *player, bool publish_la
                         .userdata = frame,
                     }
                 );
+                mark_last_sample_overlay_state(player, last, false);
             }
         }
         gst_sample_unref(last);
@@ -1170,7 +1184,7 @@ static void maybe_deinit(struct gstplayer *player) {
         gst_object_unref(GST_OBJECT(player->pipeline));
         player->pipeline = NULL;
     }
-    set_last_overlay_sample(player, NULL);
+    set_last_sample(player, NULL, false);
     player->is_buffering = false;
 }
 
@@ -1268,7 +1282,8 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     player->is_buffering = false;
     atomic_init(&player->fullscreen_overlay, false);
     atomic_init(&player->overlay_failed, false);
-    player->last_overlay_sample = NULL;
+    player->last_sample = NULL;
+    player->last_sample_was_overlay = false;
     return player;
 
     //fail_deinit_error_notifier:
@@ -1510,6 +1525,27 @@ bool gstplayer_set_fullscreen_overlay(struct gstplayer *player, bool enabled) {
 
     atomic_store(&player->overlay_failed, false);
     window_set_video_overlay_owner(window, player, true);
+
+    // If a decoded frame is already available (e.g. player is paused), present it immediately
+    // before enabling streaming-thread overlay so paused fullscreen entry works and unsupported
+    // formats fall back cleanly to EGL without waiting for another sample.
+    bool was_overlay = false;
+    GstSample *last = get_last_sample(player, &was_overlay);
+    if (last != NULL) {
+        if (!was_overlay) {
+            int ok = frame_present_drm_overlay(window, player, last, NULL);
+            if (ok == 0) {
+                mark_last_sample_overlay_state(player, last, true);
+            } else if (ok != ECANCELED && ok != EAGAIN) {
+                atomic_store(&player->overlay_failed, true);
+                window_set_video_overlay_owner(window, player, false);
+                gst_sample_unref(last);
+                return false;
+            }
+        }
+        gst_sample_unref(last);
+    }
+
     atomic_store(&player->fullscreen_overlay, true);
     return true;
 }

@@ -134,6 +134,10 @@ struct drmdev {
     int master_fd;
     void *master_fd_metadata;
 
+    pthread_mutex_t prime_import_mutex;
+    int prime_import_fd;
+    bool prime_import_attempted;
+
     struct drmdev_interface interface;
     void *userdata;
 
@@ -834,6 +838,31 @@ static int fetch_plane(int drm_fd, uint32_t plane_id, struct drm_plane *plane_ou
             committed_blend_mode = props->prop_values[j];
             assert(committed_blend_mode >= 0 && committed_blend_mode <= kMax_DrmBlendMode);
             assert(supported_blend_modes[committed_blend_mode]);
+        } else if (streq(info->name, "COLOR_ENCODING") && (info->flags & DRM_MODE_PROP_ENUM)) {
+            plane_out->has_color_encoding = true;
+            for (int i = 0; i < info->count_enums; i++) {
+                if (streq(info->enums[i].name, "ITU-R BT.601 YCbCr")) {
+                    plane_out->supported_color_encodings[kBt601_DrmColorEncoding] = true;
+                    plane_out->color_encoding_values[kBt601_DrmColorEncoding] = info->enums[i].value;
+                } else if (streq(info->enums[i].name, "ITU-R BT.709 YCbCr")) {
+                    plane_out->supported_color_encodings[kBt709_DrmColorEncoding] = true;
+                    plane_out->color_encoding_values[kBt709_DrmColorEncoding] = info->enums[i].value;
+                } else if (streq(info->enums[i].name, "ITU-R BT.2020 YCbCr")) {
+                    plane_out->supported_color_encodings[kBt2020_DrmColorEncoding] = true;
+                    plane_out->color_encoding_values[kBt2020_DrmColorEncoding] = info->enums[i].value;
+                }
+            }
+        } else if (streq(info->name, "COLOR_RANGE") && (info->flags & DRM_MODE_PROP_ENUM)) {
+            plane_out->has_color_range = true;
+            for (int i = 0; i < info->count_enums; i++) {
+                if (streq(info->enums[i].name, "YCbCr limited range")) {
+                    plane_out->supported_color_ranges[kLimited_DrmColorRange] = true;
+                    plane_out->color_range_values[kLimited_DrmColorRange] = info->enums[i].value;
+                } else if (streq(info->enums[i].name, "YCbCr full range")) {
+                    plane_out->supported_color_ranges[kFull_DrmColorRange] = true;
+                    plane_out->color_range_values[kFull_DrmColorRange] = info->enums[i].value;
+                }
+            }
         }
 
 #define CHECK_ASSIGN_PROPERTY_ID(_name_str, _name)                     \
@@ -1205,6 +1234,9 @@ struct drmdev *drmdev_new_from_interface_fd(int fd, void *fd_metadata, const str
     memset(drmdev->per_crtc_state, 0, sizeof(drmdev->per_crtc_state));
     drmdev->master_fd = master_fd;
     drmdev->master_fd_metadata = fd_metadata;
+    pthread_mutex_init(&drmdev->prime_import_mutex, get_default_mutex_attrs());
+    drmdev->prime_import_fd = -1;
+    drmdev->prime_import_attempted = false;
     drmdev->interface = *interface;
     drmdev->userdata = userdata;
     list_inithead(&drmdev->fbs);
@@ -1284,6 +1316,11 @@ static void drmdev_destroy(struct drmdev *drmdev) {
     if (drmdev->master_fd >= 0) {
         drmdev->interface.close(drmdev->master_fd, drmdev->master_fd_metadata, drmdev->userdata);
     }
+    if (drmdev->prime_import_fd >= 0) {
+        close(drmdev->prime_import_fd);
+        drmdev->prime_import_fd = -1;
+    }
+    pthread_mutex_destroy(&drmdev->prime_import_mutex);
     close(drmdev->event_fd);
     gbm_device_destroy(drmdev->gbm_device);
     free_planes(drmdev->planes, drmdev->n_planes);
@@ -1778,7 +1815,6 @@ uint32_t drmdev_add_fb_from_dmabuf_locked(
     }
 
     fb_id = drmdev_add_fb_locked(drmdev, width, height, pixel_format, bo_handle, pitch, offset, has_modifier, modifier);
-    close_unique_gem_handles(drmdev->fd, (uint32_t[4]){ bo_handle, 0, 0, 0 }, 1);
     return fb_id;
 }
 
@@ -1861,6 +1897,41 @@ uint32_t drmdev_add_fb_from_dmabuf_multiplanar(
     return fb;
 }
 
+static int drmdev_ensure_prime_import_fd_locked(struct drmdev *drmdev) {
+    if (drmdev->prime_import_fd >= 0) {
+        return drmdev->prime_import_fd;
+    }
+    if (drmdev->prime_import_attempted) {
+        return -1;
+    }
+    drmdev->prime_import_attempted = true;
+
+    char *node = drmGetDeviceNameFromFd2(drmdev->fd);
+    if (node == NULL) {
+        return -1;
+    }
+
+    int import_fd = open(node, O_RDWR | O_CLOEXEC);
+    free(node);
+    if (import_fd < 0) {
+        LOG_DEBUG("Could not open dedicated DRM prime import fd: %s\n", strerror(errno));
+        return -1;
+    }
+
+    // Authenticate the dedicated import fd against our DRM master if needed on older kernels.
+    drm_magic_t magic = 0;
+    if (drmGetMagic(import_fd, &magic) == 0) {
+        drmdev_lock(drmdev);
+        if (drmdev->master_fd >= 0) {
+            (void) drmAuthMagic(drmdev->master_fd, magic);
+        }
+        drmdev_unlock(drmdev);
+    }
+
+    drmdev->prime_import_fd = import_fd;
+    return import_fd;
+}
+
 uint32_t drmdev_add_fb_from_dmabuf_fourcc(
     struct drmdev *drmdev,
     uint32_t width,
@@ -1886,15 +1957,25 @@ uint32_t drmdev_add_fb_from_dmabuf_fourcc(
         return 0;
     }
 
+    pthread_mutex_lock(&drmdev->prime_import_mutex);
+
+    int import_fd = drmdev_ensure_prime_import_fd_locked(drmdev);
+    if (import_fd < 0) {
+        pthread_mutex_unlock(&drmdev->prime_import_mutex);
+        return 0;
+    }
+
     for (int i = 0; i < n_planes; i++) {
         if (prime_fds[i] < 0 || pitches[i] == 0) {
-            close_unique_gem_handles(drmdev->fd, bo_handles, imported);
+            close_unique_gem_handles(import_fd, bo_handles, imported);
+            pthread_mutex_unlock(&drmdev->prime_import_mutex);
             return 0;
         }
-        ok = drmPrimeFDToHandle(drmdev->fd, prime_fds[i], &bo_handles[i]);
+        ok = drmPrimeFDToHandle(import_fd, prime_fds[i], &bo_handles[i]);
         if (ok < 0) {
             LOG_DEBUG("Couldn't import DMA-BUF plane %d as GEM handle. drmPrimeFDToHandle: %s\n", i, strerror(errno));
-            close_unique_gem_handles(drmdev->fd, bo_handles, imported);
+            close_unique_gem_handles(import_fd, bo_handles, imported);
+            pthread_mutex_unlock(&drmdev->prime_import_mutex);
             return 0;
         }
         imported++;
@@ -1907,7 +1988,7 @@ uint32_t drmdev_add_fb_from_dmabuf_fourcc(
 
     if (has_modifiers && modifiers != NULL) {
         ok = drmModeAddFB2WithModifiers(
-            drmdev->fd,
+            import_fd,
             width,
             height,
             drm_format,
@@ -1919,11 +2000,12 @@ uint32_t drmdev_add_fb_from_dmabuf_fourcc(
             DRM_MODE_FB_MODIFIERS
         );
     } else {
-        ok = drmModeAddFB2(drmdev->fd, width, height, drm_format, bo_handles, fb_pitches, fb_offsets, &fb_id, 0);
+        ok = drmModeAddFB2(import_fd, width, height, drm_format, bo_handles, fb_pitches, fb_offsets, &fb_id, 0);
     }
 
     int add_fb_err = ok < 0 ? (errno != 0 ? errno : -ok) : 0;
-    close_unique_gem_handles(drmdev->fd, bo_handles, imported);
+    close_unique_gem_handles(import_fd, bo_handles, imported);
+    pthread_mutex_unlock(&drmdev->prime_import_mutex);
 
     if (ok < 0) {
         LOG_DEBUG(
@@ -2072,7 +2154,14 @@ int drmdev_rm_fb_raw(struct drmdev *drmdev, uint32_t fb_id) {
         return 0;
     }
 
-    ok = drmModeRmFB(drmdev->fd, fb_id);
+    pthread_mutex_lock(&drmdev->prime_import_mutex);
+    int rm_fd = drmdev->prime_import_fd;
+    pthread_mutex_unlock(&drmdev->prime_import_mutex);
+    if (rm_fd < 0) {
+        return EBADF;
+    }
+
+    ok = drmModeRmFB(rm_fd, fb_id);
     if (ok < 0) {
         ok = -ok;
         LOG_ERROR("Could not remove raw DRM framebuffer %" PRIu32 ". drmModeRmFB: %s\n", fb_id, strerror(ok));
@@ -3003,6 +3092,30 @@ int kms_req_builder_push_fb_layer(
         uint32_t plane_id = plane->id;
 
         /// TODO: Error checking
+        bool can_set_color_encoding = false;
+        if (layer->has_color_encoding) {
+            if (plane->has_color_encoding && DRM_ID_IS_VALID(plane->ids.color_encoding) &&
+                layer->color_encoding < kCount_DrmColorEncoding && plane->supported_color_encodings[layer->color_encoding]) {
+                can_set_color_encoding = true;
+            } else if (plane->has_color_encoding || layer->color_encoding != kBt601_DrmColorEncoding) {
+                LOG_DEBUG("DRM plane %" PRIu32 " does not support requested YCbCr color encoding %d.\n", plane_id, layer->color_encoding);
+                ok = ENOTSUP;
+                goto fail_release_plane;
+            }
+        }
+
+        bool can_set_color_range = false;
+        if (layer->has_color_range) {
+            if (plane->has_color_range && DRM_ID_IS_VALID(plane->ids.color_range) &&
+                layer->color_range < kCount_DrmColorRange && plane->supported_color_ranges[layer->color_range]) {
+                can_set_color_range = true;
+            } else if (plane->has_color_range || layer->color_range != kLimited_DrmColorRange) {
+                LOG_DEBUG("DRM plane %" PRIu32 " does not support requested YCbCr color range %d.\n", plane_id, layer->color_range);
+                ok = ENOTSUP;
+                goto fail_release_plane;
+            }
+        }
+
         /// TODO: Maybe add these in the kms_req_builder_commit instead?
         drmModeAtomicAddProperty(builder->req, plane_id, plane->ids.crtc_id, builder->crtc->id);
         drmModeAtomicAddProperty(builder->req, plane_id, plane->ids.fb_id, layer->drm_fb_id);
@@ -3037,6 +3150,24 @@ int kms_req_builder_push_fb_layer(
                 goto fail_release_plane;
             }
             // else: rotation requested but not enforced, or hardcoded rotation matches - silently skip setting property
+        }
+
+        if (can_set_color_encoding) {
+            drmModeAtomicAddProperty(
+                builder->req,
+                plane_id,
+                plane->ids.color_encoding,
+                plane->color_encoding_values[layer->color_encoding]
+            );
+        }
+
+        if (can_set_color_range) {
+            drmModeAtomicAddProperty(
+                builder->req,
+                plane_id,
+                plane->ids.color_range,
+                plane->color_range_values[layer->color_range]
+            );
         }
 
         if (index == 0) {

@@ -1219,6 +1219,44 @@ const struct gl_texture_frame *frame_get_gl_frame(struct video_frame *frame) {
     return &frame->gl_frame;
 }
 
+static bool drm_color_encoding_from_gst_info(const GstVideoInfo *info, enum drm_color_encoding *encoding_out) {
+    if (!GST_VIDEO_INFO_IS_YUV(info)) {
+        return false;
+    }
+
+    switch (GST_VIDEO_INFO_COLORIMETRY(info).matrix) {
+        case GST_VIDEO_COLOR_MATRIX_BT601:
+        case GST_VIDEO_COLOR_MATRIX_SMPTE240M:
+            *encoding_out = kBt601_DrmColorEncoding;
+            return true;
+        case GST_VIDEO_COLOR_MATRIX_BT709:
+            *encoding_out = kBt709_DrmColorEncoding;
+            return true;
+        case GST_VIDEO_COLOR_MATRIX_BT2020:
+            *encoding_out = kBt2020_DrmColorEncoding;
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool drm_color_range_from_gst_info(const GstVideoInfo *info, enum drm_color_range *range_out) {
+    if (!GST_VIDEO_INFO_IS_YUV(info)) {
+        return false;
+    }
+
+    switch (GST_VIDEO_INFO_COLORIMETRY(info).range) {
+        case GST_VIDEO_COLOR_RANGE_16_235:
+            *range_out = kLimited_DrmColorRange;
+            return true;
+        case GST_VIDEO_COLOR_RANGE_0_255:
+            *range_out = kFull_DrmColorRange;
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct overlay_fb_holder {
     struct drmdev *drmdev;
     uint32_t fb_id;
@@ -1339,6 +1377,11 @@ int frame_present_drm_overlay(struct window *window, void *overlay_owner, GstSam
     holder->fb_id = fb_id;
     holder->sample = gst_sample_ref(sample);
 
+    enum drm_color_encoding color_encoding = kBt601_DrmColorEncoding;
+    enum drm_color_range color_range = kLimited_DrmColorRange;
+    bool has_color_encoding = drm_color_encoding_from_gst_info(info, &color_encoding);
+    bool has_color_range = drm_color_range_from_gst_info(info, &color_range);
+
     ok = window_present_video_overlay(
         window,
         overlay_owner,
@@ -1347,6 +1390,10 @@ int frame_present_drm_overlay(struct window *window, void *overlay_owner, GstSam
         false,
         DRM_FORMAT_MOD_LINEAR,
         VEC2I(width, height),
+        has_color_encoding,
+        color_encoding,
+        has_color_range,
+        color_range,
         on_release_overlay_fb,
         holder
     );

@@ -224,6 +224,19 @@ enum drm_blend_mode {
     kCount_DrmBlendMode = kMax_DrmBlendMode + 1
 };
 
+enum drm_color_encoding {
+    kBt601_DrmColorEncoding,
+    kBt709_DrmColorEncoding,
+    kBt2020_DrmColorEncoding,
+    kCount_DrmColorEncoding
+};
+
+enum drm_color_range {
+    kLimited_DrmColorRange,
+    kFull_DrmColorRange,
+    kCount_DrmColorRange
+};
+
 struct drm_connector_prop_ids {
     DRM_CONNECTOR_PROPERTIES(DECLARE_PROP_ID_AS_UINT32)
 };
@@ -519,6 +532,15 @@ struct drm_plane {
     /// Only valid if @ref has_blend_mode is true.
     bool supported_blend_modes[kCount_DrmBlendMode];
 
+    /// @brief Supported YCbCr color encoding and range enum values, if exposed by the plane.
+    bool has_color_encoding;
+    bool supported_color_encodings[kCount_DrmColorEncoding];
+    uint64_t color_encoding_values[kCount_DrmColorEncoding];
+
+    bool has_color_range;
+    bool supported_color_ranges[kCount_DrmColorRange];
+    uint64_t color_range_values[kCount_DrmColorRange];
+
     struct {
         /// @brief The committed CRTC id.
         ///
@@ -773,6 +795,12 @@ struct kms_fb_layer {
 
     bool has_in_fence_fd;
     int in_fence_fd;
+
+    bool has_color_encoding;
+    enum drm_color_encoding color_encoding;
+
+    bool has_color_range;
+    enum drm_color_range color_range;
 
     bool prefer_cursor;
 };
