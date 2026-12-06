@@ -1425,8 +1425,6 @@ static int kms_window_push_composition_locked(struct window *window, struct fl_l
 
     // add cursor infos
     if (window->kms.cursor != NULL) {
-        struct vec2f cursor_disp =
-            transform_point(window->view_to_display_transform, VEC2F(window->cursor_pos.x, window->cursor_pos.y));
         ok = kms_req_builder_push_fb_layer(
             builder,
             &(const struct kms_fb_layer){
@@ -1438,8 +1436,8 @@ static int kms_window_push_composition_locked(struct window *window, struct fl_l
                 .src_y = 0,
                 .src_w = ((uint16_t) window->kms.cursor->width) << 16,
                 .src_h = ((uint16_t) window->kms.cursor->height) << 16,
-                .dst_x = (int32_t) round(cursor_disp.x) - window->kms.cursor->hotspot.x,
-                .dst_y = (int32_t) round(cursor_disp.y) - window->kms.cursor->hotspot.y,
+                .dst_x = window->cursor_pos.x - window->kms.cursor->hotspot.x,
+                .dst_y = window->cursor_pos.y - window->kms.cursor->hotspot.y,
                 .dst_w = window->kms.cursor->width,
                 .dst_h = window->kms.cursor->height,
 

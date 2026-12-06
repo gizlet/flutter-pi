@@ -32,6 +32,7 @@ struct gizlet_perf_state {
 
     uint32_t frames;
     uint32_t dropped;
+    uint32_t frame_intervals;
     uint32_t sample_count;
     uint32_t frame_us[PERF_MAX_SAMPLES];
     uint64_t frame_ns_sum;
@@ -114,6 +115,7 @@ static void reset_window_locked(uint64_t now_ns) {
     g_perf.window_start_ns = now_ns;
     g_perf.frames = 0;
     g_perf.dropped = 0;
+    g_perf.frame_intervals = 0;
     g_perf.sample_count = 0;
     g_perf.frame_ns_sum = 0;
     g_perf.frame_ns_max = 0;
@@ -144,7 +146,7 @@ static void maybe_flush_locked(uint64_t now_ns) {
 
     double elapsed_s = (double) elapsed_ns / 1000000000.0;
     double fps = elapsed_s > 0.0 ? (double) g_perf.frames / elapsed_s : 0.0;
-    double frame_avg = g_perf.sample_count > 0 ? ns_to_ms(g_perf.frame_ns_sum / g_perf.sample_count) : 0.0;
+    double frame_avg = g_perf.frame_intervals > 0 ? ns_to_ms(g_perf.frame_ns_sum / g_perf.frame_intervals) : 0.0;
     double frame_p95 = 0.0;
     if (g_perf.sample_count > 0) {
         uint32_t sorted[PERF_MAX_SAMPLES];
@@ -316,6 +318,7 @@ void gizlet_perf_record_present(uint64_t commit_ns) {
         g_perf.window_start_ns = now;
     } else if (g_perf.last_present_ns > 0 && now >= g_perf.last_present_ns) {
         uint64_t dt = now - g_perf.last_present_ns;
+        g_perf.frame_intervals++;
         g_perf.frame_ns_sum += dt;
         if (dt > g_perf.frame_ns_max) {
             g_perf.frame_ns_max = dt;

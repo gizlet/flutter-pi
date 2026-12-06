@@ -330,7 +330,15 @@ static int compositor_push_fl_layers(struct compositor *compositor, size_t n_fl_
 
             // Tell the surface that flutter has rendered into this framebuffer / texture / image.
             // It'll also read the did_update field and not update the surface revision in that case.
-            render_surface_queue_present(CAST_RENDER_SURFACE(layer->surface), fl_layer->backing_store);
+            layer->props.clip_rects = NULL;
+            ok = render_surface_queue_present(CAST_RENDER_SURFACE(layer->surface), fl_layer->backing_store);
+            if (ok != 0) {
+                LOG_ERROR("Couldn't queue render surface for presentation: %s\n", strerror(ok));
+                composition->n_layers = (size_t) (i + 1);
+                compositor_unlock(compositor);
+                fl_layer_composition_unref(composition);
+                return ok;
+            }
 
             struct view_geometry geometry = window_get_view_geometry(compositor->main_window);
             struct aa_rect raw_rect =
