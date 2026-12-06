@@ -7,8 +7,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <drm_fourcc.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -21,11 +23,18 @@ struct mock_drm_state {
     int blob_destroys;
     int handle_event_calls;
     int close_calls;
+    int prime_to_handle_calls;
+    int add_fb2_calls;
+    int rm_fb_calls;
+    int gem_close_calls;
 
     uint32_t last_commit_flags;
     uint32_t last_test_flags;
+    uint32_t last_add_fb2_fourcc;
+    uint32_t last_rm_fb_id;
     int commit_error;
     int test_error;
+    int add_fb2_error;
 
     bool has_pending_event;
     void *pending_event_userdata;
@@ -132,6 +141,64 @@ static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     return 0;
 }
 
+static int mock_drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
+    (void) fd;
+    g_mock.prime_to_handle_calls++;
+    if (prime_fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    // Same prime_fd maps to the same GEM handle, matching kernel behavior for single-buffer NV12.
+    *handle = (uint32_t) (500 + prime_fd);
+    return 0;
+}
+
+static int mock_drmModeAddFB2(
+    int fd,
+    uint32_t width,
+    uint32_t height,
+    uint32_t pixel_format,
+    const uint32_t bo_handles[4],
+    const uint32_t pitches[4],
+    const uint32_t offsets[4],
+    uint32_t *buf_id,
+    uint32_t flags
+) {
+    (void) fd;
+    (void) width;
+    (void) height;
+    (void) bo_handles;
+    (void) pitches;
+    (void) offsets;
+    (void) flags;
+    g_mock.add_fb2_calls++;
+    g_mock.last_add_fb2_fourcc = pixel_format;
+    if (g_mock.add_fb2_error != 0) {
+        errno = g_mock.add_fb2_error;
+        return -g_mock.add_fb2_error;
+    }
+    *buf_id = (uint32_t) (900 + g_mock.add_fb2_calls);
+    return 0;
+}
+
+static int mock_drmModeRmFB(int fd, uint32_t bufferId) {
+    (void) fd;
+    g_mock.rm_fb_calls++;
+    g_mock.last_rm_fb_id = bufferId;
+    return 0;
+}
+
+static int mock_ioctl(int fd, unsigned long request, void *arg) {
+    (void) fd;
+    if (request == DRM_IOCTL_GEM_CLOSE) {
+        struct drm_gem_close *req = arg;
+        (void) req;
+        g_mock.gem_close_calls++;
+        return 0;
+    }
+    return 0;
+}
+
 #define drmAuthMagic mock_drmAuthMagic
 #define drmModeAtomicAlloc mock_drmModeAtomicAlloc
 #define drmModeAtomicDuplicate mock_drmModeAtomicDuplicate
@@ -141,6 +208,10 @@ static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
 #define drmModeDestroyPropertyBlob mock_drmModeDestroyPropertyBlob
 #define drmModeAtomicCommit mock_drmModeAtomicCommit
 #define drmHandleEvent mock_drmHandleEvent
+#define drmPrimeFDToHandle mock_drmPrimeFDToHandle
+#define drmModeAddFB2 mock_drmModeAddFB2
+#define drmModeRmFB mock_drmModeRmFB
+#define ioctl mock_ioctl
 #define poll mock_poll
 
 #include "../src/modesetting.c"
@@ -154,6 +225,10 @@ static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
 #undef drmModeDestroyPropertyBlob
 #undef drmModeAtomicCommit
 #undef drmHandleEvent
+#undef drmPrimeFDToHandle
+#undef drmModeAddFB2
+#undef drmModeRmFB
+#undef ioctl
 #undef poll
 
 static void mock_close_cb(int fd, void *fd_metadata, void *userdata) {
@@ -497,6 +572,110 @@ static void test_suspend_releases_inflight_req_on_poll_timeout(void) {
     destroy_fake_drmdev(dev);
 }
 
+static void test_dmabuf_fourcc_fb_and_dedup_gem_close(void) {
+    struct drmdev *dev = create_fake_drmdev();
+
+    // NV12 in a single shared DMA-BUF fd (Y at offset 0, UV at offset 1280*720).
+    int fds[4] = { 17, 17, -1, -1 };
+    uint32_t pitches[4] = { 1280, 1280, 0, 0 };
+    uint32_t offsets[4] = { 0, 1280 * 720, 0, 0 };
+
+    uint32_t fb_id = drmdev_add_fb_from_dmabuf_fourcc(
+        dev,
+        1280,
+        720,
+        DRM_FORMAT_NV12,
+        2,
+        fds,
+        pitches,
+        offsets,
+        false,
+        NULL
+    );
+    TEST_ASSERT_NOT_EQUAL_UINT32(0, fb_id);
+    TEST_ASSERT_EQUAL_INT(2, g_mock.prime_to_handle_calls);
+    TEST_ASSERT_EQUAL_INT(1, g_mock.add_fb2_calls);
+    TEST_ASSERT_EQUAL_UINT32(DRM_FORMAT_NV12, g_mock.last_add_fb2_fourcc);
+    // Deduplicated GEM handle must be closed exactly once, not twice.
+    TEST_ASSERT_EQUAL_INT(1, g_mock.gem_close_calls);
+
+    TEST_ASSERT_EQUAL_INT(0, drmdev_rm_fb_raw(dev, fb_id));
+    TEST_ASSERT_EQUAL_INT(1, g_mock.rm_fb_calls);
+    TEST_ASSERT_EQUAL_UINT32(fb_id, g_mock.last_rm_fb_id);
+
+    // Distinct plane fds close both handles even when drmModeAddFB2 fails.
+    g_mock.add_fb2_error = EINVAL;
+    int two_fds[4] = { 18, 19, -1, -1 };
+    uint32_t failed_fb = drmdev_add_fb_from_dmabuf_fourcc(
+        dev,
+        1280,
+        720,
+        DRM_FORMAT_NV12,
+        2,
+        two_fds,
+        pitches,
+        offsets,
+        false,
+        NULL
+    );
+    TEST_ASSERT_EQUAL_UINT32(0, failed_fb);
+    TEST_ASSERT_EQUAL_INT(3, g_mock.gem_close_calls);
+
+    destroy_fake_drmdev(dev);
+}
+
+static void test_raw_drm_format_overlay_plane_allocation(void) {
+    struct drmdev *dev = create_fake_drmdev();
+    free(dev->planes);
+
+    // Configure Primary plane (RGB only) + Overlay plane (supports NV12).
+    dev->n_planes = 2;
+    dev->planes = calloc(2, sizeof *dev->planes);
+    dev->planes[0].id = 30;
+    dev->planes[0].possible_crtcs = 1;
+    dev->planes[0].type = kPrimary_DrmPlaneType;
+    dev->planes[0].supported_formats[PIXFMT_XRGB8888] = true;
+    dev->planes[0].supported_drm_formats = (uint32_t[]){ DRM_FORMAT_XRGB8888 };
+    dev->planes[0].n_supported_drm_formats = 1;
+
+    dev->planes[1].id = 31;
+    dev->planes[1].possible_crtcs = 1;
+    dev->planes[1].type = kOverlay_DrmPlaneType;
+    dev->planes[1].supported_drm_formats = (uint32_t[]){ DRM_FORMAT_NV12, DRM_FORMAT_XRGB8888 };
+    dev->planes[1].n_supported_drm_formats = 2;
+
+    struct fb_counter f = { 0 };
+    struct kms_req_builder *builder = drmdev_create_request_builder(dev, 20);
+    TEST_ASSERT_NOT_NULL(builder);
+    struct kms_fb_layer nv12_layer = {
+        .drm_fb_id = 77,
+        .format = PIXFMT_XRGB8888,
+        .has_drm_format = true,
+        .drm_format = DRM_FORMAT_NV12,
+        .src_w = 1280 << 16,
+        .src_h = 720 << 16,
+        .dst_w = 1024,
+        .dst_h = 576,
+    };
+    TEST_ASSERT_EQUAL_INT(0, kms_req_builder_push_fb_layer(builder, &nv12_layer, on_fb_release, NULL, &f, NULL));
+    TEST_ASSERT_EQUAL_INT(1, builder->n_layers);
+    TEST_ASSERT_EQUAL_UINT32(31, builder->layers[0].plane_id);
+    kms_req_builder_unref(builder);
+    TEST_ASSERT_EQUAL_INT(1, f.released);
+
+    // Now allow NV12 on Primary plane (like RK3326 VOP WIN0) -> primary plane 30 is selected first.
+    dev->planes[0].supported_drm_formats = (uint32_t[]){ DRM_FORMAT_XRGB8888, DRM_FORMAT_NV12 };
+    dev->planes[0].n_supported_drm_formats = 2;
+    builder = drmdev_create_request_builder(dev, 20);
+    TEST_ASSERT_NOT_NULL(builder);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_builder_push_fb_layer(builder, &nv12_layer, on_fb_release, NULL, &f, NULL));
+    TEST_ASSERT_EQUAL_UINT32(30, builder->layers[0].plane_id);
+    kms_req_builder_unref(builder);
+    TEST_ASSERT_EQUAL_INT(2, f.released);
+
+    destroy_fake_drmdev(dev);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_modeset_runs_synchronously_then_nonblocking);
@@ -504,5 +683,7 @@ int main(void) {
     RUN_TEST(test_kms_req_test_is_nondestructive);
     RUN_TEST(test_suspend_drops_queued_and_drains_inflight_flip);
     RUN_TEST(test_suspend_releases_inflight_req_on_poll_timeout);
+    RUN_TEST(test_dmabuf_fourcc_fb_and_dedup_gem_close);
+    RUN_TEST(test_raw_drm_format_overlay_plane_allocation);
     return UNITY_END();
 }

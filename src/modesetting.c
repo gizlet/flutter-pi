@@ -576,6 +576,35 @@ bool drm_plane_supports_unmodified_format(struct drm_plane *plane, enum pixfmt f
     return plane->supported_formats[format];
 }
 
+static bool drm_plane_supports_drm_format(struct drm_plane *plane, uint32_t drm_format, bool has_modifier, uint64_t modifier) {
+    if (has_modifier) {
+        if (!plane->supports_modifiers || plane->supported_modified_formats_blob == NULL) {
+            return false;
+        }
+        struct drm_format_modifier_blob *blob = plane->supported_modified_formats_blob;
+        struct drm_format_modifier *modifiers = (void *) (((char *) blob) + blob->modifiers_offset);
+        uint32_t *formats = (void *) (((char *) blob) + blob->formats_offset);
+        for (int i = 0; i < (int) blob->count_modifiers; i++) {
+            if (modifiers[i].modifier != modifier) {
+                continue;
+            }
+            for (int j = (int) modifiers[i].offset; j < (int) blob->count_formats && j < (int) modifiers[i].offset + 64; j++) {
+                if ((modifiers[i].formats & (1ull << (j - (int) modifiers[i].offset))) != 0 && formats[j] == drm_format) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    for (size_t i = 0; i < plane->n_supported_drm_formats; i++) {
+        if (plane->supported_drm_formats[i] == drm_format) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool drm_crtc_any_plane_supports_format(struct drmdev *drmdev, struct drm_crtc *crtc, enum pixfmt pixel_format) {
     struct drm_plane *plane;
 
@@ -857,6 +886,17 @@ static int fetch_plane(int drm_fd, uint32_t plane_id, struct drm_plane *plane_ou
     }
 #endif
 
+    uint32_t *supported_drm_formats = NULL;
+    size_t n_supported_drm_formats = 0;
+    if (plane->count_formats > 0 && plane->formats != NULL) {
+        supported_drm_formats = memdup(plane->formats, plane->count_formats * sizeof(*plane->formats));
+        if (supported_drm_formats == NULL) {
+            ok = ENOMEM;
+            goto fail_maybe_free_supported_modified_formats_blob;
+        }
+        n_supported_drm_formats = plane->count_formats;
+    }
+
     plane_out->id = plane->plane_id;
     plane_out->possible_crtcs = plane->possible_crtcs;
     plane_out->ids = ids;
@@ -871,6 +911,8 @@ static int fetch_plane(int drm_fd, uint32_t plane_id, struct drm_plane *plane_ou
     plane_out->has_hardcoded_rotation = has_hardcoded_rotation;
     plane_out->hardcoded_rotation = hardcoded_rotation;
     memcpy(plane_out->supported_formats, supported_formats, sizeof supported_formats);
+    plane_out->supported_drm_formats = supported_drm_formats;
+    plane_out->n_supported_drm_formats = n_supported_drm_formats;
     plane_out->has_alpha = has_alpha;
     plane_out->has_blend_mode = has_blend_mode;
     memcpy(plane_out->supported_blend_modes, supported_blend_modes, sizeof supported_blend_modes);
@@ -909,6 +951,12 @@ fail_free_plane:
 static void free_plane(UNUSED struct drm_plane *plane) {
     if (plane->supported_modified_formats_blob != NULL) {
         free(plane->supported_modified_formats_blob);
+        plane->supported_modified_formats_blob = NULL;
+    }
+    if (plane->supported_drm_formats != NULL) {
+        free(plane->supported_drm_formats);
+        plane->supported_drm_formats = NULL;
+        plane->n_supported_drm_formats = 0;
     }
 }
 
@@ -926,7 +974,7 @@ static int fetch_planes(struct drmdev *drmdev, struct drm_plane **planes_out, si
         ok = fetch_plane(drmdev->fd, drmdev->plane_res->planes[i], planes + i);
         if (ok != 0) {
             for (int j = 0; j < i; j++) {
-                free_plane(planes + i);
+                free_plane(planes + j);
             }
             free(planes);
             return ENOMEM;
@@ -1685,6 +1733,29 @@ uint32_t drmdev_add_fb(
     );
 }
 
+static void close_unique_gem_handles(int drm_fd, const uint32_t bo_handles[4], int count) {
+    for (int i = 0; i < count && i < 4; i++) {
+        uint32_t handle = bo_handles[i];
+        if (handle == 0) {
+            continue;
+        }
+        bool duplicate = false;
+        for (int j = 0; j < i; j++) {
+            if (bo_handles[j] == handle) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        struct drm_gem_close close_req = { .handle = handle };
+        if (ioctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &close_req) < 0) {
+            LOG_ERROR("Couldn't close GEM handle %" PRIu32 ". ioctl(DRM_IOCTL_GEM_CLOSE): %s\n", handle, strerror(errno));
+        }
+    }
+}
+
 uint32_t drmdev_add_fb_from_dmabuf_locked(
     struct drmdev *drmdev,
     uint32_t width,
@@ -1696,7 +1767,8 @@ uint32_t drmdev_add_fb_from_dmabuf_locked(
     bool has_modifier,
     uint64_t modifier
 ) {
-    uint32_t bo_handle;
+    uint32_t bo_handle = 0;
+    uint32_t fb_id;
     int ok;
 
     ok = drmPrimeFDToHandle(drmdev->fd, prime_fd, &bo_handle);
@@ -1705,7 +1777,9 @@ uint32_t drmdev_add_fb_from_dmabuf_locked(
         return 0;
     }
 
-    return drmdev_add_fb_locked(drmdev, width, height, pixel_format, prime_fd, pitch, offset, has_modifier, modifier);
+    fb_id = drmdev_add_fb_locked(drmdev, width, height, pixel_format, bo_handle, pitch, offset, has_modifier, modifier);
+    close_unique_gem_handles(drmdev->fd, (uint32_t[4]){ bo_handle, 0, 0, 0 }, 1);
+    return fb_id;
 }
 
 uint32_t drmdev_add_fb_from_dmabuf(
@@ -1785,6 +1859,84 @@ uint32_t drmdev_add_fb_from_dmabuf_multiplanar(
     drmdev_unlock(drmdev);
 
     return fb;
+}
+
+uint32_t drmdev_add_fb_from_dmabuf_fourcc(
+    struct drmdev *drmdev,
+    uint32_t width,
+    uint32_t height,
+    uint32_t drm_format,
+    int n_planes,
+    const int prime_fds[4],
+    const uint32_t pitches[4],
+    const uint32_t offsets[4],
+    bool has_modifiers,
+    const uint64_t modifiers[4]
+) {
+    uint32_t bo_handles[4] = { 0, 0, 0, 0 };
+    uint32_t fb_pitches[4] = { 0, 0, 0, 0 };
+    uint32_t fb_offsets[4] = { 0, 0, 0, 0 };
+    uint64_t fb_modifiers[4] = { 0, 0, 0, 0 };
+    uint32_t fb_id = 0;
+    int imported = 0;
+    int ok;
+
+    ASSERT_NOT_NULL(drmdev);
+    if (width == 0 || height == 0 || n_planes <= 0 || n_planes > 4) {
+        return 0;
+    }
+
+    for (int i = 0; i < n_planes; i++) {
+        if (prime_fds[i] < 0 || pitches[i] == 0) {
+            close_unique_gem_handles(drmdev->fd, bo_handles, imported);
+            return 0;
+        }
+        ok = drmPrimeFDToHandle(drmdev->fd, prime_fds[i], &bo_handles[i]);
+        if (ok < 0) {
+            LOG_DEBUG("Couldn't import DMA-BUF plane %d as GEM handle. drmPrimeFDToHandle: %s\n", i, strerror(errno));
+            close_unique_gem_handles(drmdev->fd, bo_handles, imported);
+            return 0;
+        }
+        imported++;
+        fb_pitches[i] = pitches[i];
+        fb_offsets[i] = offsets[i];
+        if (has_modifiers && modifiers != NULL) {
+            fb_modifiers[i] = modifiers[i];
+        }
+    }
+
+    if (has_modifiers && modifiers != NULL) {
+        ok = drmModeAddFB2WithModifiers(
+            drmdev->fd,
+            width,
+            height,
+            drm_format,
+            bo_handles,
+            fb_pitches,
+            fb_offsets,
+            fb_modifiers,
+            &fb_id,
+            DRM_MODE_FB_MODIFIERS
+        );
+    } else {
+        ok = drmModeAddFB2(drmdev->fd, width, height, drm_format, bo_handles, fb_pitches, fb_offsets, &fb_id, 0);
+    }
+
+    int add_fb_err = ok < 0 ? (errno != 0 ? errno : -ok) : 0;
+    close_unique_gem_handles(drmdev->fd, bo_handles, imported);
+
+    if (ok < 0) {
+        LOG_DEBUG(
+            "Couldn't create DRM FB for fourcc 0x%08" PRIx32 " (%ux%u). drmModeAddFB2: %s\n",
+            drm_format,
+            width,
+            height,
+            strerror(add_fb_err)
+        );
+        return 0;
+    }
+
+    return fb_id;
 }
 
 uint32_t drmdev_add_fb_from_gbm_bo_locked(struct drmdev *drmdev, struct gbm_bo *bo, bool cast_opaque) {
@@ -1910,6 +2062,24 @@ int drmdev_rm_fb(struct drmdev *drmdev, uint32_t fb_id) {
     drmdev_unlock(drmdev);
 
     return ok;
+}
+
+int drmdev_rm_fb_raw(struct drmdev *drmdev, uint32_t fb_id) {
+    int ok;
+
+    ASSERT_NOT_NULL(drmdev);
+    if (fb_id == 0) {
+        return 0;
+    }
+
+    ok = drmModeRmFB(drmdev->fd, fb_id);
+    if (ok < 0) {
+        ok = -ok;
+        LOG_ERROR("Could not remove raw DRM framebuffer %" PRIu32 ". drmModeRmFB: %s\n", fb_id, strerror(ok));
+        return ok;
+    }
+
+    return 0;
 }
 
 bool drmdev_can_modeset(struct drmdev *drmdev) {
@@ -2199,6 +2369,7 @@ static bool plane_qualifies(
     bool allow_overlay,
     bool allow_cursor,
     enum pixfmt format,
+    bool has_drm_format, uint32_t drm_format,
     bool has_modifier, uint64_t modifier,
     bool has_zpos, int64_t zpos_lower_limit, int64_t zpos_upper_limit,
     bool has_rotation, drm_plane_transform_t rotation,
@@ -2226,7 +2397,15 @@ static bool plane_qualifies(
         ASSERT(false);
     }
 
-    if (has_modifier) {
+    if (has_drm_format) {
+        if (!drm_plane_supports_drm_format(plane, drm_format, has_modifier, modifier)) {
+            LOG_DRM_PLANE_ALLOCATION_DEBUG(
+                "    does not qualify: plane does not support raw DRM fourcc 0x%08" PRIx32 ".\n",
+                drm_format
+            );
+            return false;
+        }
+    } else if (has_modifier) {
         if (!plane->supported_modified_formats_blob) {
             // return false if we want a modified format but the plane doesn't support modified formats
             LOG_DRM_PLANE_ALLOCATION_DEBUG(
@@ -2325,6 +2504,7 @@ static struct drm_plane *allocate_plane(
     bool allow_overlay,
     bool allow_cursor,
     enum pixfmt format,
+    bool has_drm_format, uint32_t drm_format,
     bool has_modifier, uint64_t modifier,
     bool has_zpos, int64_t zpos_lower_limit, int64_t zpos_upper_limit,
     bool has_rotation, drm_plane_transform_t rotation,
@@ -2342,6 +2522,8 @@ static struct drm_plane *allocate_plane(
                 allow_overlay,
                 allow_cursor,
                 format,
+                has_drm_format,
+                drm_format,
                 has_modifier,
                 modifier,
                 has_zpos,
@@ -2581,6 +2763,7 @@ int kms_req_builder_push_fb_layer(
             /* allow_overlay */ false,
             /* allow_cursor  */ true,
             /* format */ layer->format,
+            /* drm_format */ layer->has_drm_format, layer->drm_format,
             /* modifier */ layer->has_modifier, layer->modifier,
             /* zpos */ false, 0, 0,
             /* rotation */ layer->has_rotation, layer->rotation,
@@ -2597,6 +2780,7 @@ int kms_req_builder_push_fb_layer(
                 /* allow_overlay */ false,
                 /* allow_cursor  */ true,
                 /* format */ layer->format,
+                /* drm_format */ layer->has_drm_format, layer->drm_format,
                 /* modifier */ layer->has_modifier, layer->modifier,
                 /* zpos */ false, 0, 0,
                 /* rotation */ false, PLANE_TRANSFORM_NONE,
@@ -2626,6 +2810,7 @@ int kms_req_builder_push_fb_layer(
             /* allow_overlay */ false,
             /* allow_cursor */ false,
             /* format */ layer->format,
+            /* drm_format */ layer->has_drm_format, layer->drm_format,
             /* modifier */ layer->has_modifier, layer->modifier,
             /* zpos */ false, 0, 0,
             /* rotation */ layer->has_rotation, layer->rotation,
@@ -2633,7 +2818,7 @@ int kms_req_builder_push_fb_layer(
             // clang-format on
         );
 
-        if (plane == NULL && !get_pixfmt_info(layer->format)->is_opaque) {
+        if (plane == NULL && !layer->has_drm_format && !get_pixfmt_info(layer->format)->is_opaque) {
             // maybe we can find a plane if we use the opaque version of this pixel format?
             plane = allocate_plane(
                 // clang-format off
@@ -2642,6 +2827,7 @@ int kms_req_builder_push_fb_layer(
                 /* allow_overlay */ false,
                 /* allow_cursor */ false,
                 /* format */ pixfmt_opaque(layer->format),
+                /* drm_format */ false, 0,
                 /* modifier */ layer->has_modifier, layer->modifier,
                 /* zpos */ false, 0, 0,
                 /* rotation */ layer->has_rotation, layer->rotation,
@@ -2659,6 +2845,7 @@ int kms_req_builder_push_fb_layer(
                 /* allow_overlay */ false,
                 /* allow_cursor */ false,
                 /* format */ layer->format,
+                /* drm_format */ layer->has_drm_format, layer->drm_format,
                 /* modifier */ layer->has_modifier, layer->modifier,
                 /* zpos */ false, 0, 0,
                 /* rotation */ false, PLANE_TRANSFORM_NONE,
@@ -2666,7 +2853,7 @@ int kms_req_builder_push_fb_layer(
                 // clang-format on
             );
 
-            if (plane == NULL && !get_pixfmt_info(layer->format)->is_opaque) {
+            if (plane == NULL && !layer->has_drm_format && !get_pixfmt_info(layer->format)->is_opaque) {
                 plane = allocate_plane(
                     // clang-format off
                     builder,
@@ -2674,6 +2861,41 @@ int kms_req_builder_push_fb_layer(
                     /* allow_overlay */ false,
                     /* allow_cursor */ false,
                     /* format */ pixfmt_opaque(layer->format),
+                    /* drm_format */ false, 0,
+                    /* modifier */ layer->has_modifier, layer->modifier,
+                    /* zpos */ false, 0, 0,
+                    /* rotation */ false, PLANE_TRANSFORM_NONE,
+                    /* id_range */ false, 0
+                    // clang-format on
+                );
+            }
+        }
+
+        // For raw fourcc video layers (e.g. NV12), also allow overlay planes if primary lacks that format.
+        if (plane == NULL && layer->has_drm_format) {
+            plane = allocate_plane(
+                // clang-format off
+                builder,
+                /* allow_primary */ false,
+                /* allow_overlay */ true,
+                /* allow_cursor */ false,
+                /* format */ layer->format,
+                /* drm_format */ true, layer->drm_format,
+                /* modifier */ layer->has_modifier, layer->modifier,
+                /* zpos */ false, 0, 0,
+                /* rotation */ layer->has_rotation, layer->rotation,
+                /* id_range */ false, 0
+                // clang-format on
+            );
+            if (plane == NULL && layer->has_rotation && !layer->enforce_rotation) {
+                plane = allocate_plane(
+                    // clang-format off
+                    builder,
+                    /* allow_primary */ false,
+                    /* allow_overlay */ true,
+                    /* allow_cursor */ false,
+                    /* format */ layer->format,
+                    /* drm_format */ true, layer->drm_format,
                     /* modifier */ layer->has_modifier, layer->modifier,
                     /* zpos */ false, 0, 0,
                     /* rotation */ false, PLANE_TRANSFORM_NONE,
@@ -2691,6 +2913,7 @@ int kms_req_builder_push_fb_layer(
             /* allow_overlay */ true,
             /* allow_cursor */ false,
             /* format */ layer->format,
+            /* drm_format */ layer->has_drm_format, layer->drm_format,
             /* modifier */ layer->has_modifier, layer->modifier,
             /* zpos */ true, builder->next_zpos, INT64_MAX,
             /* rotation */ layer->has_rotation, layer->rotation,
@@ -2710,6 +2933,7 @@ int kms_req_builder_push_fb_layer(
                 /* allow_overlay */ true,
                 /* allow_cursor */ false,
                 /* format */ layer->format,
+                /* drm_format */ layer->has_drm_format, layer->drm_format,
                 /* modifier */ layer->has_modifier, layer->modifier,
                 /* zpos */ false, 0, 0,
                 /* rotation */ layer->has_rotation, layer->rotation,
@@ -2727,6 +2951,7 @@ int kms_req_builder_push_fb_layer(
                 /* allow_overlay */ true,
                 /* allow_cursor */ false,
                 /* format */ layer->format,
+                /* drm_format */ layer->has_drm_format, layer->drm_format,
                 /* modifier */ layer->has_modifier, layer->modifier,
                 /* zpos */ true, builder->next_zpos, INT64_MAX,
                 /* rotation */ false, PLANE_TRANSFORM_NONE,
@@ -2742,6 +2967,7 @@ int kms_req_builder_push_fb_layer(
                     /* allow_overlay */ true,
                     /* allow_cursor */ false,
                     /* format */ layer->format,
+                    /* drm_format */ layer->has_drm_format, layer->drm_format,
                     /* modifier */ layer->has_modifier, layer->modifier,
                     /* zpos */ false, 0, 0,
                     /* rotation */ false, PLANE_TRANSFORM_NONE,
@@ -3117,8 +3343,12 @@ kms_req_commit_locked(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
             plane->committed_state.rotation = layer->rotation;
         }
 
-        plane->committed_state.has_format = true;
-        plane->committed_state.format = layer->layer.format;
+        if (layer->layer.has_drm_format) {
+            plane->committed_state.has_format = false;
+        } else {
+            plane->committed_state.has_format = true;
+            plane->committed_state.format = layer->layer.format;
+        }
 
         // builder->layers[i].plane->committed_state.alpha = layer->alpha;
         // builder->layers[i].plane->committed_state.blend_mode = builder->layers[i].layer.blend_mode;

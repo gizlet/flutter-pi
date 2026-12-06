@@ -164,6 +164,10 @@ int gstplayer_step_forward(struct gstplayer *player);
 
 int gstplayer_step_backward(struct gstplayer *player);
 
+/// Enable or disable direct DRM fullscreen video overlay for this player.
+/// Returns true when direct overlay is enabled and supported by the display window.
+bool gstplayer_set_fullscreen_overlay(struct gstplayer *player, bool enabled);
+
 /// @brief Get the value notifier for the video info.
 ///
 /// Gets notified with a value of type `struct video_info*` when the video info changes.
@@ -231,6 +235,10 @@ struct _GstSample;
 ATTR_CONST GstVideoFormat gst_video_format_from_drm_format(uint32_t drm_format);
 
 struct video_frame *frame_new(struct frame_interface *interface, GstSample *sample, const GstVideoInfo *info);
+
+struct window;
+
+int frame_present_drm_overlay(struct window *window, void *overlay_owner, GstSample *sample, const GstVideoInfo *info);
 
 void frame_destroy(struct video_frame *frame);
 

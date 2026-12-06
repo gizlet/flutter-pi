@@ -1536,6 +1536,33 @@ static int on_step_backward_v2(const struct raw_std_value *arg, FlutterPlatformM
     return platch_respond_success_std(responsehandle, &STDNULL);
 }
 
+static int on_set_fullscreen_overlay_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *second;
+    struct gstplayer *player;
+    bool enabled;
+    int ok;
+
+    ok = check_arg_is_minimum_sized_list(arg, 2, responsehandle);
+    if (ok != 0) {
+        return 0;
+    }
+
+    player = get_player_from_v2_list_arg(arg, responsehandle);
+    if (player == NULL) {
+        return 0;
+    }
+
+    second = raw_std_list_get_nth_element(arg, 1);
+    if (raw_std_value_is_bool(second)) {
+        enabled = raw_std_value_as_bool(second);
+    } else {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg[1]` to be a bool.");
+    }
+
+    bool active = gstplayer_set_fullscreen_overlay(player, enabled);
+    return platch_respond_success_std(responsehandle, &STDBOOL(active));
+}
+
 static int on_receive_method_channel_v2(char *channel, struct platch_obj *object, FlutterPlatformMessageResponseHandle *responsehandle) {
     const struct raw_std_value *envelope, *method, *arg;
 
@@ -1583,6 +1610,8 @@ static int on_receive_method_channel_v2(char *channel, struct platch_obj *object
         return on_step_backward_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "fastSeek")) {
         return on_fast_seek_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "setFullscreenOverlay")) {
+        return on_set_fullscreen_overlay_v2(arg, responsehandle);
     } else {
         return platch_respond_not_implemented(responsehandle);
     }

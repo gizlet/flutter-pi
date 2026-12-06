@@ -156,6 +156,8 @@ typedef void (*compositor_frame_begin_cb_t)(void *userdata, uint64_t vblank_ns, 
 
 struct compositor *compositor_new(struct tracer *tracer, struct window *main_window);
 
+struct window *compositor_get_main_window(struct compositor *compositor);
+
 void compositor_destroy(struct compositor *compositor);
 
 DECLARE_REF_OPS(compositor)

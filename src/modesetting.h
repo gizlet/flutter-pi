@@ -482,6 +482,10 @@ struct drm_plane {
     /// supported_formats[PIXFMT_ARGB8888] is true.
     bool supported_formats[PIXFMT_COUNT];
 
+    /// @brief Raw DRM fourcc formats supported by this plane (including YUV formats like NV12).
+    uint32_t *supported_drm_formats;
+    size_t n_supported_drm_formats;
+
     /// @brief True if this plane has an IN_FORMATS property attached and
     /// supports scanning out buffers with explicit format modifiers.
     bool supports_modifiers;
@@ -703,11 +707,38 @@ uint32_t drmdev_add_fb_from_dmabuf_multiplanar(
     const uint64_t modifiers[4]
 );
 
+/**
+ * @brief Import DMA-BUF plane fds directly into a DRM framebuffer using a raw DRM fourcc
+ * (such as DRM_FORMAT_NV12), closing temporary GEM handles before returning.
+ *
+ * Framebuffers created with this function are not inserted into drmdev->fbs and must be
+ * destroyed with @ref drmdev_rm_fb_raw (which is safe to call from KMS release callbacks
+ * without reacquiring drmdev->mutex).
+ */
+uint32_t drmdev_add_fb_from_dmabuf_fourcc(
+    struct drmdev *drmdev,
+    uint32_t width,
+    uint32_t height,
+    uint32_t drm_format,
+    int n_planes,
+    const int prime_fds[4],
+    const uint32_t pitches[4],
+    const uint32_t offsets[4],
+    bool has_modifiers,
+    const uint64_t modifiers[4]
+);
+
 uint32_t drmdev_add_fb_from_gbm_bo(struct drmdev *drmdev, struct gbm_bo *bo, bool cast_opaque);
 
 int drmdev_rm_fb_locked(struct drmdev *drmdev, uint32_t fb_id);
 
 int drmdev_rm_fb(struct drmdev *drmdev, uint32_t fb_id);
+
+/**
+ * @brief Remove a DRM framebuffer created via @ref drmdev_add_fb_from_dmabuf_fourcc
+ * without locking drmdev->mutex (safe inside page-flip / KMS release callbacks).
+ */
+int drmdev_rm_fb_raw(struct drmdev *drmdev, uint32_t fb_id);
 
 int drmdev_get_last_vblank(struct drmdev *drmdev, uint32_t crtc_id, uint64_t *last_vblank_ns_out);
 
@@ -728,6 +759,8 @@ typedef void (*kms_scanout_cb_t)(struct drmdev *drmdev, uint64_t vblank_ns, void
 struct kms_fb_layer {
     uint32_t drm_fb_id;
     enum pixfmt format;
+    bool has_drm_format;
+    uint32_t drm_format;
     bool has_modifier;
     uint64_t modifier;
 

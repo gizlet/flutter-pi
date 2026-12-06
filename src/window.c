@@ -192,6 +192,11 @@ struct window {
 
         bool logged_cursor_plane_allocation_failed;
         bool has_cursor_plane;
+
+        void *video_overlay_owner;
+        bool video_overlay_presenting;
+        uint32_t video_overlay_format;
+        struct vec2i video_overlay_src_size;
     } kms;
 
     /**
@@ -1392,6 +1397,10 @@ static int kms_window_push_composition_locked(struct window *window, struct fl_l
     /// TODO: If we don't have new revisions, we don't need to scanout anything.
     fl_layer_composition_swap_ptrs(&window->composition, composition);
 
+    if (window->kms.video_overlay_presenting) {
+        return 0;
+    }
+
     builder = drmdev_create_request_builder(window->kms.drmdev, window->kms.crtc->id);
     if (builder == NULL) {
         ok = ENOMEM;
@@ -2075,4 +2084,222 @@ struct vec2i window_get_cursor_pos(struct window *window) {
     struct vec2i pos = window->cursor_pos;
     window_unlock(window);
     return pos;
+}
+
+struct drmdev *window_get_drmdev(struct window *window) {
+    ASSERT_NOT_NULL(window);
+
+    window_lock(window);
+    struct drmdev *drmdev = window->kms.drmdev;
+    window_unlock(window);
+    return drmdev;
+}
+
+bool window_supports_video_overlay(struct window *window) {
+    ASSERT_NOT_NULL(window);
+
+    window_lock(window);
+    bool supported = window->kms.drmdev != NULL && window->kms.crtc != NULL && window->kms.connector != NULL &&
+                     window->kms.mode != NULL && !window->rotation.rotate_90 && !window->rotation.rotate_180 &&
+                     !window->rotation.rotate_270;
+    window_unlock(window);
+    return supported;
+}
+
+void window_set_video_overlay_owner(struct window *window, void *owner, bool active) {
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(owner);
+
+    window_lock(window);
+    if (active) {
+        if (window->kms.video_overlay_owner != owner) {
+            window->kms.video_overlay_owner = owner;
+            window->kms.video_overlay_presenting = false;
+            window->kms.video_overlay_format = 0;
+            window->kms.video_overlay_src_size = VEC2I(0, 0);
+        }
+    } else if (window->kms.video_overlay_owner == owner) {
+        bool was_presenting = window->kms.video_overlay_presenting;
+        window->kms.video_overlay_owner = NULL;
+        window->kms.video_overlay_presenting = false;
+        window->kms.video_overlay_format = 0;
+        window->kms.video_overlay_src_size = VEC2I(0, 0);
+
+        if (was_presenting && window->kms.drmdev != NULL && window->composition != NULL) {
+            struct fl_layer_composition *comp = fl_layer_composition_ref(window->composition);
+            kms_window_push_composition_locked(window, comp);
+            fl_layer_composition_unref(comp);
+        }
+    }
+    window_unlock(window);
+}
+
+int window_present_video_overlay(
+    struct window *window,
+    void *owner,
+    uint32_t fb_id,
+    uint32_t drm_format,
+    bool has_modifier,
+    uint64_t modifier,
+    struct vec2i src_size,
+    kms_fb_release_cb_t release_cb,
+    void *userdata
+) {
+    struct kms_req_builder *builder = NULL;
+    struct kms_req *req = NULL;
+    bool release_owned = false;
+    int ok = 0;
+
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(owner);
+
+    window_lock(window);
+
+    if (window->kms.drmdev == NULL || window->kms.crtc == NULL || window->kms.connector == NULL || window->kms.mode == NULL) {
+        ok = ENOTSUP;
+        goto fail_unlock;
+    }
+
+    if (window->rotation.rotate_90 || window->rotation.rotate_180 || window->rotation.rotate_270) {
+        ok = ENOTSUP;
+        goto fail_unlock;
+    }
+
+    if (window->kms.video_overlay_owner != owner) {
+        ok = ECANCELED;
+        goto fail_unlock;
+    }
+
+    if (fb_id == 0 || src_size.x <= 0 || src_size.y <= 0 || src_size.x > 16384 || src_size.y > 16384) {
+        ok = EINVAL;
+        goto fail_unlock;
+    }
+
+    struct vec2i disp_size = VEC2I((int) window->display_size.x, (int) window->display_size.y);
+    struct aa_rect dst_rect = gizlet_compute_aspect_fit_rect(src_size, disp_size);
+    if (dst_rect.size.x <= 0.0 || dst_rect.size.y <= 0.0) {
+        ok = EINVAL;
+        goto fail_unlock;
+    }
+
+    builder = drmdev_create_request_builder(window->kms.drmdev, window->kms.crtc->id);
+    if (builder == NULL) {
+        ok = ENOMEM;
+        goto fail_unlock;
+    }
+
+    if (window->kms.should_apply_mode) {
+        ok = kms_req_builder_set_connector(builder, window->kms.connector->id);
+        if (ok != 0) {
+            goto fail_unlock;
+        }
+        ok = kms_req_builder_set_mode(builder, window->kms.mode);
+        if (ok != 0) {
+            goto fail_unlock;
+        }
+    }
+
+    ok = kms_req_builder_push_fb_layer(
+        builder,
+        &(const struct kms_fb_layer){
+            .drm_fb_id = fb_id,
+            .format = PIXFMT_XRGB8888,
+            .has_drm_format = true,
+            .drm_format = drm_format,
+            .has_modifier = has_modifier,
+            .modifier = modifier,
+            .src_x = 0,
+            .src_y = 0,
+            .src_w = (int32_t) (((uint32_t) src_size.x) << 16),
+            .src_h = (int32_t) (((uint32_t) src_size.y) << 16),
+            .dst_x = (int32_t) dst_rect.offset.x,
+            .dst_y = (int32_t) dst_rect.offset.y,
+            .dst_w = (int32_t) dst_rect.size.x,
+            .dst_h = (int32_t) dst_rect.size.y,
+            .has_rotation = true,
+            .rotation = PLANE_TRANSFORM_ROTATE_0,
+            .enforce_rotation = false,
+            .has_in_fence_fd = false,
+            .in_fence_fd = 0,
+        },
+        release_cb,
+        NULL,
+        userdata,
+        NULL
+    );
+    if (ok != 0) {
+        goto fail_unlock;
+    }
+    release_owned = true;
+
+    req = kms_req_builder_build(builder);
+    kms_req_builder_unref(builder);
+    builder = NULL;
+    if (req == NULL) {
+        ok = ENOMEM;
+        goto fail_unlock;
+    }
+
+    bool needs_probe = !window->kms.video_overlay_presenting || window->kms.video_overlay_format != drm_format ||
+                       window->kms.video_overlay_src_size.x != src_size.x || window->kms.video_overlay_src_size.y != src_size.y;
+    if (needs_probe) {
+        int test_ok = kms_req_test(req);
+        if (test_ok != 0) {
+            LOG_DEBUG(
+                "DRM video overlay probe rejected fourcc 0x%08" PRIx32 " (%dx%d -> %dx%d): %s\n",
+                drm_format,
+                src_size.x,
+                src_size.y,
+                (int) dst_rect.size.x,
+                (int) dst_rect.size.y,
+                strerror(test_ok)
+            );
+            ok = test_ok;
+            goto fail_restore_unlock;
+        }
+    }
+
+    uint64_t commit_start_ns = gizlet_perf_enabled() ? gizlet_perf_now_ns() : 0;
+    ok = kms_req_present(req, NULL, NULL, NULL);
+    if (ok != 0) {
+        goto fail_restore_unlock;
+    }
+
+    if (gizlet_perf_enabled()) {
+        uint64_t commit_end_ns = gizlet_perf_now_ns();
+        gizlet_perf_record_present(commit_end_ns >= commit_start_ns ? commit_end_ns - commit_start_ns : 0);
+    }
+
+    window->kms.video_overlay_presenting = true;
+    window->kms.video_overlay_format = drm_format;
+    window->kms.video_overlay_src_size = src_size;
+
+    window_unlock(window);
+    kms_req_unref(req);
+    return 0;
+
+fail_restore_unlock:
+    if (window->kms.video_overlay_presenting) {
+        window->kms.video_overlay_presenting = false;
+        window->kms.video_overlay_format = 0;
+        window->kms.video_overlay_src_size = VEC2I(0, 0);
+        if (window->composition != NULL) {
+            struct fl_layer_composition *comp = fl_layer_composition_ref(window->composition);
+            kms_window_push_composition_locked(window, comp);
+            fl_layer_composition_unref(comp);
+        }
+    }
+
+fail_unlock:
+    window_unlock(window);
+    if (req != NULL) {
+        kms_req_unref(req);
+    }
+    if (builder != NULL) {
+        kms_req_builder_unref(builder);
+    }
+    if (!release_owned && release_cb != NULL) {
+        release_cb(userdata);
+    }
+    return ok;
 }

@@ -16,6 +16,7 @@
 #include <sys/eventfd.h>
 
 #include "flutter-pi.h"
+#include "gizlet_perf.h"
 #include "notifier_listener.h"
 #include "platformchannel.h"
 #include "pluginregistry.h"
@@ -23,6 +24,7 @@
 #include "texture_registry.h"
 #include "util/collection.h"
 #include "util/logging.h"
+#include "window.h"
 
 #ifdef DEBUG
     #define DEBUG_TRACE_BEGIN(player, name) trace_begin(player, name)
@@ -161,6 +163,8 @@ struct gstplayer {
 
     bool is_live;
     bool is_buffering;
+    atomic_bool fullscreen_overlay;
+    atomic_bool overlay_failed;
 };
 
 #define MAX_N_PLANES 4
@@ -654,19 +658,35 @@ static GstPadProbeReturn on_query_appsink(GstPad *pad, GstPadProbeInfo *info, vo
     return GST_PAD_PROBE_HANDLED;
 }
 
-static void on_element_added(GstBin *bin, GstElement *element, void *userdata) {
+static void on_deep_element_added(GstBin *bin, GstBin *sub_bin, GstElement *element, void *userdata) {
     GstElementFactory *factory;
     const char *factory_name;
 
-    (void) userdata;
     (void) bin;
+    (void) sub_bin;
+    (void) userdata;
 
     factory = gst_element_get_factory(element);
-    factory_name = gst_plugin_feature_get_name(factory);
+    if (factory == NULL) {
+        return;
+    }
+
+    factory_name = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
+    if (factory_name == NULL) {
+        return;
+    }
 
     if (g_str_has_prefix(factory_name, "v4l2video") && g_str_has_suffix(factory_name, "dec")) {
-        gst_util_set_object_arg(G_OBJECT(element), "capture-io-mode", "dmabuf");
-        fprintf(stderr, "[gstreamer video player] found gstreamer V4L2 video decoder element with name \"%s\"\n", GST_OBJECT_NAME(element));
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "capture-io-mode") != NULL) {
+            gst_util_set_object_arg(G_OBJECT(element), "capture-io-mode", "dmabuf");
+        }
+        LOG_DEBUG("Configured V4L2 video decoder \"%s\" (%s) for dmabuf capture\n", GST_OBJECT_NAME(element), factory_name);
+    }
+
+    if ((g_str_has_prefix(factory_name, "v4l2sl") && g_str_has_suffix(factory_name, "dec")) ||
+        gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_DECODER | GST_ELEMENT_FACTORY_TYPE_MEDIA_VIDEO)) {
+        gizlet_perf_set_video_decoder(factory_name);
+        LOG_DEBUG("Selected GStreamer video decoder: %s (%s)\n", factory_name, GST_OBJECT_NAME(element));
     }
 }
 
@@ -698,13 +718,25 @@ static GstPadProbeReturn on_probe_pad(GstPad *pad, GstPadProbeInfo *info, void *
     }
 
     player->has_gst_info = true;
+    atomic_store(&player->overlay_failed, false);
+
+    GstCapsFeatures *features = gst_caps_get_features(caps, 0);
+    bool is_dmabuf_caps = features != NULL && gst_caps_features_contains(features, GST_CAPS_FEATURE_MEMORY_DMABUF);
+    const char *format_name = gst_video_format_to_string(player->gst_info.finfo->format);
+    gizlet_perf_set_video_caps(
+        GST_VIDEO_INFO_WIDTH(&player->gst_info),
+        GST_VIDEO_INFO_HEIGHT(&player->gst_info),
+        format_name,
+        is_dmabuf_caps
+    );
 
     LOG_DEBUG(
-        "on_probe_pad, fps: %f, res: % 4d x % 4d, format: %s\n",
+        "on_probe_pad, fps: %f, res: % 4d x % 4d, format: %s%s\n",
         (double) GST_VIDEO_INFO_FPS_N(&player->gst_info) / GST_VIDEO_INFO_FPS_D(&player->gst_info),
         GST_VIDEO_INFO_WIDTH(&player->gst_info),
         GST_VIDEO_INFO_HEIGHT(&player->gst_info),
-        gst_video_format_to_string(player->gst_info.finfo->format)
+        format_name,
+        is_dmabuf_caps ? " (memory:DMABuf)" : ""
     );
 
     player->info.info.width = GST_VIDEO_INFO_WIDTH(&player->gst_info);
@@ -753,8 +785,36 @@ static void on_appsink_eos(GstAppSink *appsink, void *userdata) {
     }
 }
 
+static void present_video_sample(struct gstplayer *player, GstSample *sample) {
+    const GstVideoInfo *info = player->has_gst_info ? &player->gst_info : NULL;
+
+    if (atomic_load(&player->fullscreen_overlay) && !atomic_load(&player->overlay_failed)) {
+        struct window *window = flutterpi_get_main_window(player->flutterpi);
+        if (window != NULL) {
+            int ok = frame_present_drm_overlay(window, player, sample, info);
+            if (ok == 0) {
+                return;
+            }
+            if (ok != ECANCELED && ok != EAGAIN) {
+                atomic_store(&player->overlay_failed, true);
+            }
+        }
+    }
+
+    struct video_frame *frame = frame_new(player->frame_interface, sample, info);
+    if (frame != NULL) {
+        texture_push_frame(
+            player->texture,
+            &(struct texture_frame){
+                .gl = *frame_get_gl_frame(frame),
+                .destroy = on_destroy_texture_frame,
+                .userdata = frame,
+            }
+        );
+    }
+}
+
 static GstFlowReturn on_appsink_new_preroll(GstAppSink *appsink, void *userdata) {
-    struct video_frame *frame;
     struct gstplayer *player;
     GstSample *sample;
 
@@ -769,27 +829,13 @@ static GstFlowReturn on_appsink_new_preroll(GstAppSink *appsink, void *userdata)
         return GST_FLOW_ERROR;
     }
 
-    /// TODO: Attempt to upload using gst_gl_upload here
-    frame = frame_new(player->frame_interface, sample, player->has_gst_info ? &player->gst_info : NULL);
-
+    present_video_sample(player, sample);
     gst_sample_unref(sample);
-
-    if (frame != NULL) {
-        texture_push_frame(
-            player->texture,
-            &(struct texture_frame){
-                .gl = *frame_get_gl_frame(frame),
-                .destroy = on_destroy_texture_frame,
-                .userdata = frame,
-            }
-        );
-    }
 
     return GST_FLOW_OK;
 }
 
 static GstFlowReturn on_appsink_new_sample(GstAppSink *appsink, void *userdata) {
-    struct video_frame *frame;
     struct gstplayer *player;
     GstSample *sample;
 
@@ -798,27 +844,14 @@ static GstFlowReturn on_appsink_new_sample(GstAppSink *appsink, void *userdata) 
 
     player = userdata;
 
-    /// TODO: Attempt to upload using gst_gl_upload here
     sample = gst_app_sink_try_pull_sample(appsink, 0);
     if (sample == NULL) {
         LOG_ERROR("gstreamer returned a NULL sample.\n");
         return GST_FLOW_ERROR;
     }
 
-    frame = frame_new(player->frame_interface, sample, player->has_gst_info ? &player->gst_info : NULL);
-
+    present_video_sample(player, sample);
     gst_sample_unref(sample);
-
-    if (frame != NULL) {
-        texture_push_frame(
-            player->texture,
-            &(struct texture_frame){
-                .gl = *frame_get_gl_frame(frame),
-                .destroy = on_destroy_texture_frame,
-                .userdata = frame,
-            }
-        );
-    }
 
     return GST_FLOW_OK;
 }
@@ -844,6 +877,80 @@ void on_source_setup(GstElement *bin, GstElement *source, gpointer userdata) {
     }
 }
 
+static bool format_list_contains(const GstVideoFormat *formats, size_t count, GstVideoFormat fmt) {
+    for (size_t i = 0; i < count; i++) {
+        if (formats[i] == fmt) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static GstCaps *build_appsink_caps(struct frame_interface *frame_interface) {
+    GstVideoFormat ordered[64];
+    size_t n_ordered = 0;
+
+    // Pass 1: prioritize NV12 (native Hantro VPU / V4L2 output) and other YUV formats first,
+    // then RGB formats, restricted to linear buffers that EGL can import cleanly.
+    for (int pass = 0; pass < 3; pass++) {
+        for_each_format_in_frame_interface(i, format, frame_interface) {
+            if (format->modifier != DRM_FORMAT_MOD_LINEAR) {
+                continue;
+            }
+            GstVideoFormat gst_format = gst_video_format_from_drm_format(format->format);
+            if (gst_format == GST_VIDEO_FORMAT_UNKNOWN) {
+                continue;
+            }
+            const GstVideoFormatInfo *finfo = gst_video_format_get_info(gst_format);
+            if (finfo == NULL) {
+                continue;
+            }
+
+            bool match = false;
+            if (pass == 0) {
+                match = (gst_format == GST_VIDEO_FORMAT_NV12);
+            } else if (pass == 1) {
+                match = GST_VIDEO_FORMAT_INFO_IS_YUV(finfo);
+            } else {
+                match = !GST_VIDEO_FORMAT_INFO_IS_YUV(finfo);
+            }
+            if (!match || format_list_contains(ordered, n_ordered, gst_format)) {
+                continue;
+            }
+            if (n_ordered < ARRAY_SIZE(ordered)) {
+                ordered[n_ordered++] = gst_format;
+            }
+        }
+    }
+
+    if (n_ordered == 0) {
+        return NULL;
+    }
+
+    GstCaps *caps = gst_caps_new_empty();
+    // Prefer zero-copy memory:DMABuf caps first so stateless/stateful V4L2 decoders
+    // (e.g. v4l2slh264dec on RK3326 Hantro) negotiate DMA-BUF directly.
+    for (size_t i = 0; i < n_ordered; i++) {
+        GstCaps *dmabuf_caps = gst_caps_new_simple(
+            "video/x-raw",
+            "format",
+            G_TYPE_STRING,
+            gst_video_format_to_string(ordered[i]),
+            NULL
+        );
+        gst_caps_set_features(dmabuf_caps, 0, gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_DMABUF, NULL));
+        gst_caps_append(caps, dmabuf_caps);
+    }
+    // Fall back to system-memory video/x-raw for software decoders or CPU filter pipelines.
+    for (size_t i = 0; i < n_ordered; i++) {
+        gst_caps_append(
+            caps,
+            gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, gst_video_format_to_string(ordered[i]), NULL)
+        );
+    }
+    return caps;
+}
+
 static int init(struct gstplayer *player, bool force_sw_decoders) {
     GstStateChangeReturn state_change_return;
     sd_event_source *busfd_event_source;
@@ -854,7 +961,8 @@ static int init(struct gstplayer *player, bool force_sw_decoders) {
     GError *error = NULL;
     int ok;
 
-    static const char *default_pipeline_descr = "uridecodebin name=\"src\" ! video/x-raw ! appsink sync=true name=\"sink\"";
+    static const char *default_pipeline_descr =
+        "uridecodebin name=\"src\" ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 ! appsink sync=true name=\"sink\"";
 
     const char *pipeline_descr;
     if (player->pipeline_description != NULL) {
@@ -919,18 +1027,13 @@ static int init(struct gstplayer *player, bool force_sw_decoders) {
     gst_app_sink_set_drop(GST_APP_SINK(sink), FALSE);
 
     // configure our caps
-    // we only accept video formats that we can actually upload to EGL
-    GstCaps *caps = gst_caps_new_empty();
-    for_each_format_in_frame_interface(i, format, player->frame_interface) {
-        GstVideoFormat gst_format = gst_video_format_from_drm_format(format->format);
-        if (gst_format == GST_VIDEO_FORMAT_UNKNOWN) {
-            continue;
-        }
-
-        gst_caps_append(caps, gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, gst_video_format_to_string(gst_format), NULL));
+    // we prefer zero-copy video/x-raw(memory:DMABuf) for formats EGL can import,
+    // with system-memory video/x-raw as fallback.
+    GstCaps *caps = build_appsink_caps(player->frame_interface);
+    if (caps != NULL) {
+        gst_app_sink_set_caps(GST_APP_SINK(sink), caps);
+        gst_caps_unref(caps);
     }
-    gst_app_sink_set_caps(GST_APP_SINK(sink), caps);
-    gst_caps_unref(caps);
 
     gst_app_sink_set_callbacks(
         GST_APP_SINK(sink),
@@ -942,12 +1045,9 @@ static int init(struct gstplayer *player, bool force_sw_decoders) {
 
     gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_probe_pad, player, NULL);
 
-    /// FIXME: Make this work for custom pipelines as well.
-    if (src != NULL) {
-        g_signal_connect(src, "element-added", G_CALLBACK(on_element_added), player);
-    } else {
-        LOG_DEBUG("Couldn't find \"src\" element to setup v4l2 'capture-io-mode' to 'dmabuf'.\n");
-    }
+    // Connect deep-element-added on the entire pipeline so decoders nested inside
+    // uridecodebin3 / decodebin3 (e.g. v4l2slh264dec, v4l2video*dec) are observed.
+    g_signal_connect(pipeline, "deep-element-added", G_CALLBACK(on_deep_element_added), player);
 
     if (src != NULL) {
         gst_object_unref(src);
@@ -990,6 +1090,8 @@ fail_unref_pipeline:
 }
 
 static void maybe_deinit(struct gstplayer *player) {
+    gstplayer_set_fullscreen_overlay(player, false);
+
     if (player->busfd_events != NULL) {
         sd_event_source_unrefp(&player->busfd_events);
     }
@@ -1102,6 +1204,8 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     player->busfd_events = NULL;
     player->is_live = false;
     player->is_buffering = false;
+    atomic_init(&player->fullscreen_overlay, false);
+    atomic_init(&player->overlay_failed, false);
     return player;
 
     //fail_deinit_error_notifier:
@@ -1326,6 +1430,28 @@ int gstplayer_step_backward(struct gstplayer *player) {
     }
 
     return 0;
+}
+
+bool gstplayer_set_fullscreen_overlay(struct gstplayer *player, bool enabled) {
+    ASSERT_NOT_NULL(player);
+
+    struct window *window = flutterpi_get_main_window(player->flutterpi);
+    if (!enabled) {
+        atomic_store(&player->fullscreen_overlay, false);
+        if (window != NULL) {
+            window_set_video_overlay_owner(window, player, false);
+        }
+        return false;
+    }
+
+    if (window == NULL || !window_supports_video_overlay(window)) {
+        return false;
+    }
+
+    atomic_store(&player->overlay_failed, false);
+    window_set_video_overlay_owner(window, player, true);
+    atomic_store(&player->fullscreen_overlay, true);
+    return true;
 }
 
 struct notifier *gstplayer_get_video_info_notifier(struct gstplayer *player) {
