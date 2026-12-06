@@ -121,6 +121,7 @@ struct drmdev {
         void_callback_t destroy_callback;
 
         struct kms_req *last_flipped;
+        struct kms_req *pending_req;
 
         bool flip_pending;
         uint64_t flip_commit_ns;
@@ -1222,6 +1223,7 @@ static void drmdev_destroy(struct drmdev *drmdev) {
 
     for (size_t i = 0; i < ARRAY_SIZE(drmdev->per_crtc_state); i++) {
         assert(drmdev->per_crtc_state[i].queued == NULL);
+        assert(drmdev->per_crtc_state[i].pending_req == NULL);
         assert(drmdev->per_crtc_state[i].last_flipped == NULL);
         if (drmdev->per_crtc_state[i].destroy_callback != NULL) {
             drmdev->per_crtc_state[i].destroy_callback(drmdev->per_crtc_state[i].userdata);
@@ -1394,6 +1396,9 @@ drmdev_on_page_flip_locked(int fd, unsigned int sequence, unsigned int tv_sec, u
         drmdev->per_crtc_state[crtc->index].flip_commit_ns = 0;
     }
     drmdev->per_crtc_state[crtc->index].flip_pending = false;
+    if (drmdev->per_crtc_state[crtc->index].pending_req == req) {
+        drmdev->per_crtc_state[crtc->index].pending_req = NULL;
+    }
 
     kms_scanout_cb_t scanout_cb = drmdev->per_crtc_state[crtc->index].scanout_callback;
     void *cb_userdata = drmdev->per_crtc_state[crtc->index].userdata;
@@ -1975,6 +1980,12 @@ void drmdev_suspend(struct drmdev *drmdev) {
         }
     }
 
+    // Close master_fd before retiring any uncompleted page-flip event references so
+    // the kernel cannot deliver those events after we release their userdata refs.
+    drmdev->interface.close(drmdev->master_fd, drmdev->master_fd_metadata, drmdev->userdata);
+    drmdev->master_fd = -1;
+    drmdev->master_fd_metadata = NULL;
+
     for (size_t i = 0; i < ARRAY_SIZE(drmdev->per_crtc_state); i++) {
         drmdev->per_crtc_state[i].flip_pending = false;
         drmdev->per_crtc_state[i].flip_commit_ns = 0;
@@ -1989,11 +2000,12 @@ void drmdev_suspend(struct drmdev *drmdev) {
             drmdev->per_crtc_state[i].scanout_callback = NULL;
             drmdev->per_crtc_state[i].userdata = NULL;
         }
+        if (drmdev->per_crtc_state[i].pending_req != NULL) {
+            struct kms_req *orphaned = drmdev->per_crtc_state[i].pending_req;
+            drmdev->per_crtc_state[i].pending_req = NULL;
+            kms_req_unref(orphaned);
+        }
     }
-
-    drmdev->interface.close(drmdev->master_fd, drmdev->master_fd_metadata, drmdev->userdata);
-    drmdev->master_fd = -1;
-    drmdev->master_fd_metadata = NULL;
 
     drmdev_unlock(drmdev);
 }
@@ -3140,6 +3152,9 @@ kms_req_commit_locked(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
     drmdev_set_scanout_callback_locked(builder->drmdev, builder->crtc->id, scanout_cb, userdata, destroy_cb);
     builder->drmdev->per_crtc_state[builder->crtc->index].flip_pending = true;
     builder->drmdev->per_crtc_state[builder->crtc->index].flip_commit_ns = gizlet_perf_enabled() ? gizlet_perf_now_ns() : 0;
+    if (!internally_blocking) {
+        builder->drmdev->per_crtc_state[builder->crtc->index].pending_req = req;
+    }
 
     if (internally_blocking) {
         uint64_t sequence = 0;

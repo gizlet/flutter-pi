@@ -8,7 +8,11 @@
 
 #include <unity.h>
 
+#include "compositor_ng.h"
+#include "frame_scheduler.h"
 #include "gizlet_config.h"
+#include "tracer.h"
+#include "window.h"
 
 void setUp(void) {
 }
@@ -160,11 +164,71 @@ static void test_map_layer_rect_to_display(void) {
     TEST_ASSERT_EQUAL_INT(270, (int) r.size.y);
 }
 
+static void test_cursor_bounds_and_transform_with_logical_size(void) {
+    struct tracer *tracer = tracer_new_with_stubs();
+    TEST_ASSERT_NOT_NULL(tracer);
+    struct frame_scheduler *scheduler = frame_scheduler_new(false, kDoubleBufferedVsync_PresentMode, NULL, NULL);
+    TEST_ASSERT_NOT_NULL(scheduler);
+
+    struct window *win = dummy_window_new(
+        tracer,
+        scheduler,
+        kOpenGL_RendererType,
+        NULL,
+        NULL,
+        VEC2I(1024, 768),
+        false,
+        0,
+        0,
+        60.0
+    );
+    TEST_ASSERT_NOT_NULL(win);
+    TEST_ASSERT_TRUE(window_configure_logical_size(win, VEC2I(640, 480)));
+
+    struct view_geometry geo = window_get_view_geometry(win);
+    TEST_ASSERT_EQUAL_INT(640, (int) geo.view_size.x);
+    TEST_ASSERT_EQUAL_INT(480, (int) geo.view_size.y);
+    TEST_ASSERT_EQUAL_INT(1024, (int) geo.display_size.x);
+    TEST_ASSERT_EQUAL_INT(768, (int) geo.display_size.y);
+
+    // Display coordinate (800, 600) maps to logical view coordinate (500, 375).
+    struct vec2f view_pt = transform_point(geo.display_to_view_transform, VEC2F(800.0, 600.0));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 500.0f, (float) view_pt.x);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 375.0f, (float) view_pt.y);
+
+    struct compositor *comp = compositor_new(tracer, win);
+    TEST_ASSERT_NOT_NULL(comp);
+
+    // Hardware cursor moves in display coordinates and must not be clamped to view_size (640x480).
+    compositor_set_cursor(comp, true, true, false, POINTER_KIND_NONE, true, VEC2F(900.0, 700.0));
+    struct vec2i pos = window_get_cursor_pos(win);
+    TEST_ASSERT_EQUAL_INT(900, pos.x);
+    TEST_ASSERT_EQUAL_INT(700, pos.y);
+
+    // Overshoot clamps to display_size (1024x768), not view_size.
+    compositor_set_cursor(comp, false, false, false, POINTER_KIND_NONE, true, VEC2F(500.0, 500.0));
+    pos = window_get_cursor_pos(win);
+    TEST_ASSERT_EQUAL_INT(1024, pos.x);
+    TEST_ASSERT_EQUAL_INT(768, pos.y);
+
+    // Undershoot clamps to (0, 0).
+    compositor_set_cursor(comp, false, false, false, POINTER_KIND_NONE, true, VEC2F(-2000.0, -2000.0));
+    pos = window_get_cursor_pos(win);
+    TEST_ASSERT_EQUAL_INT(0, pos.x);
+    TEST_ASSERT_EQUAL_INT(0, pos.y);
+
+    compositor_unref(comp);
+    window_unref(win);
+    frame_scheduler_unref(scheduler);
+    tracer_unref(tracer);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_parse_size_string);
     RUN_TEST(test_load_and_resolve_logical_size);
     RUN_TEST(test_aspect_fit_rect);
     RUN_TEST(test_map_layer_rect_to_display);
+    RUN_TEST(test_cursor_bounds_and_transform_with_logical_size);
     return UNITY_END();
 }

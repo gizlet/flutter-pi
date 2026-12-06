@@ -571,14 +571,14 @@ void compositor_set_cursor(
 
         if (compositor->cursor_pos.x < 0.0f) {
             compositor->cursor_pos.x = 0.0f;
-        } else if (compositor->cursor_pos.x > viewgeo.view_size.x) {
-            compositor->cursor_pos.x = viewgeo.view_size.x;
+        } else if (compositor->cursor_pos.x > viewgeo.display_size.x) {
+            compositor->cursor_pos.x = viewgeo.display_size.x;
         }
 
         if (compositor->cursor_pos.y < 0.0f) {
             compositor->cursor_pos.y = 0.0f;
-        } else if (compositor->cursor_pos.y > viewgeo.view_size.y) {
-            compositor->cursor_pos.y = viewgeo.view_size.y;
+        } else if (compositor->cursor_pos.y > viewgeo.display_size.y) {
+            compositor->cursor_pos.y = viewgeo.display_size.y;
         }
     }
 

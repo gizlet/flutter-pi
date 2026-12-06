@@ -169,4 +169,6 @@ int window_set_cursor(
     // clang-format on
 );
 
+struct vec2i window_get_cursor_pos(struct window *window);
+
 #endif  // _FLUTTERPI_SRC_WINDOW_H

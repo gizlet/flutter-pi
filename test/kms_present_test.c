@@ -453,11 +453,56 @@ static void test_suspend_drops_queued_and_drains_inflight_flip(void) {
     destroy_fake_drmdev(dev);
 }
 
+static void test_suspend_releases_inflight_req_on_poll_timeout(void) {
+    struct drmdev *dev = create_fake_drmdev();
+    struct fb_counter f0 = { 0 }, f1 = { 0 }, f2 = { 0 };
+
+    // Initial synchronous modeset commit.
+    struct kms_req *req0 = build_frame_req(dev, 1, true, &f0);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_present(req0, NULL, NULL, NULL));
+    kms_req_unref(req0);
+
+    // Non-blocking commit stays in-flight; queued frame waits behind it.
+    struct kms_req *req1 = build_frame_req(dev, 2, true, &f1);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_present(req1, on_scanout_cb, &f1, on_destroy_cb));
+    kms_req_unref(req1);
+
+    struct kms_req *req2 = build_frame_req(dev, 3, true, &f2);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_present(req2, on_scanout_cb, &f2, on_destroy_cb));
+    kms_req_unref(req2);
+
+    TEST_ASSERT_TRUE(dev->per_crtc_state[0].flip_pending);
+    TEST_ASSERT_NOT_NULL(dev->per_crtc_state[0].pending_req);
+    TEST_ASSERT_NOT_NULL(dev->per_crtc_state[0].queued);
+
+    // Simulate page-flip event never arriving before poll timeout during suspend.
+    g_mock.poll_ready = false;
+    drmdev_suspend(dev);
+
+    TEST_ASSERT_EQUAL_INT(1, g_mock.close_calls);
+    TEST_ASSERT_EQUAL_INT(-1, dev->master_fd);
+    TEST_ASSERT_FALSE(dev->per_crtc_state[0].flip_pending);
+    TEST_ASSERT_NULL(dev->per_crtc_state[0].pending_req);
+    TEST_ASSERT_NULL(dev->per_crtc_state[0].queued);
+    // Both queued (f2) and orphaned in-flight (f1) requests must release their buffers and destroy callbacks.
+    TEST_ASSERT_EQUAL_INT(1, f2.released);
+    TEST_ASSERT_EQUAL_INT(0, f2.scanned_out);
+    TEST_ASSERT_EQUAL_INT(1, f2.destroyed);
+    TEST_ASSERT_EQUAL_INT(1, f1.released);
+    TEST_ASSERT_EQUAL_INT(0, f1.scanned_out);
+    TEST_ASSERT_EQUAL_INT(1, f1.destroyed);
+    // f0 remains last_flipped, holding 1 ref to dev (+1 base ref = 2).
+    TEST_ASSERT_EQUAL_INT(2, refcount_get_for_debug(&dev->n_refs));
+
+    destroy_fake_drmdev(dev);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_modeset_runs_synchronously_then_nonblocking);
     RUN_TEST(test_present_coalesces_queued_frames_and_promotes_on_flip);
     RUN_TEST(test_kms_req_test_is_nondestructive);
     RUN_TEST(test_suspend_drops_queued_and_drains_inflight_flip);
+    RUN_TEST(test_suspend_releases_inflight_req_on_poll_timeout);
     return UNITY_END();
 }

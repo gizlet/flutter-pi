@@ -2056,13 +2056,23 @@ static int dummy_window_set_cursor_locked(
 ) {
     ASSERT_NOT_NULL(window);
 
-    (void) window;
     (void) has_enabled;
     (void) enabled;
     (void) has_kind;
     (void) kind;
-    (void) has_pos;
-    (void) pos;
+
+    if (has_pos) {
+        window->cursor_pos = pos;
+    }
 
     return 0;
+}
+
+struct vec2i window_get_cursor_pos(struct window *window) {
+    ASSERT_NOT_NULL(window);
+
+    window_lock(window);
+    struct vec2i pos = window->cursor_pos;
+    window_unlock(window);
+    return pos;
 }
