@@ -21,6 +21,8 @@
 #include "cursor.h"
 #include "flutter-pi.h"
 #include "frame_scheduler.h"
+#include "gizlet_config.h"
+#include "gizlet_perf.h"
 #include "modesetting.h"
 #include "render_surface.h"
 #include "surface.h"
@@ -97,10 +99,26 @@ struct window {
     struct vec2f view_size;
 
     /**
+     * @brief The backing-store render surface size in display orientation (equals view_size when rotation is 0/180,
+     * swapped for 90/270).
+     */
+    struct vec2f surface_size;
+
+    /**
      * @brief The actual size of the view on the display, pixels.
      *
      */
     struct vec2f display_size;
+
+    /**
+     * @brief Destination rectangle on the physical display where the render surface is scanned out.
+     */
+    struct aa_rect presentation_rect;
+
+    /**
+     * @brief Rotation-only root surface transform passed to Flutter Engine (excludes KMS display scaling).
+     */
+    struct mat3f surface_transform;
 
     /**
      * @brief The rotation we should apply to the flutter layers to present them on screen.
@@ -397,13 +415,17 @@ static int window_init(
     window->width_mm = width_mm;
     window->height_mm = height_mm;
     window->view_size = rotation.rotate_90 || rotation.rotate_270 ? VEC2F(height, width) : VEC2F(width, height);
+    window->surface_size = VEC2F(width, height);
     window->display_size = VEC2F(width, height);
+    window->presentation_rect = AA_RECT_FROM_COORDS(0, 0, width, height);
+    window->surface_transform = window->view_to_display_transform;
     window->rotation = rotation;
     window->orientation = orientation;
     window->original_orientation = original_orientation;
     window->has_forced_pixel_format = has_forced_pixel_format;
     window->forced_pixel_format = forced_pixel_format;
     window->composition = NULL;
+    memset(&window->kms, 0, sizeof window->kms);
     window->renderer_type = kOpenGL_RendererType;
     window->gl_renderer = NULL;
     window->vk_renderer = NULL;
@@ -447,13 +469,224 @@ int window_push_composition(struct window *window, struct fl_layer_composition *
     return window->push_composition(window, composition);
 }
 
+static void noop_fb_release(void *userdata) {
+    (void) userdata;
+}
+
+static int probe_kms_plane_scaling(struct window *window, struct vec2i src_size, struct aa_rect dst_rect) {
+    struct drmdev *drmdev = window->kms.drmdev;
+    uint32_t gem_handle = 0;
+    uint32_t pitch = 0;
+    size_t buf_size = 0;
+    uint32_t fb_id = 0;
+    enum pixfmt fb_format = PIXFMT_XRGB8888;
+    int ok;
+
+    if (drmdev == NULL) {
+        return 0;
+    }
+    if (!drmdev_supports_dumb_buffers(drmdev)) {
+        return ENOTSUP;
+    }
+
+    ok = drmdev_create_dumb_buffer(drmdev, src_size.x, src_size.y, 32, &gem_handle, &pitch, &buf_size);
+    if (ok != 0) {
+        return ok;
+    }
+
+    fb_id = drmdev_add_fb(drmdev, (uint32_t) src_size.x, (uint32_t) src_size.y, fb_format, gem_handle, pitch, 0, false, 0);
+    if (fb_id == 0) {
+        fb_format = PIXFMT_ARGB8888;
+        fb_id = drmdev_add_fb(drmdev, (uint32_t) src_size.x, (uint32_t) src_size.y, fb_format, gem_handle, pitch, 0, false, 0);
+        if (fb_id == 0) {
+            drmdev_destroy_dumb_buffer(drmdev, gem_handle);
+            return EIO;
+        }
+    }
+
+    struct kms_req_builder *builder = drmdev_create_request_builder(drmdev, window->kms.crtc->id);
+    if (builder == NULL) {
+        ok = ENOMEM;
+        goto out_rm_fb;
+    }
+
+    ok = kms_req_builder_set_connector(builder, window->kms.connector->id);
+    if (ok != 0) {
+        goto out_unref_builder;
+    }
+
+    ok = kms_req_builder_set_mode(builder, window->kms.mode);
+    if (ok != 0) {
+        goto out_unref_builder;
+    }
+
+    ok = kms_req_builder_push_fb_layer(
+        builder,
+        &(const struct kms_fb_layer){
+            .drm_fb_id = fb_id,
+            .format = fb_format,
+            .has_modifier = false,
+            .modifier = 0,
+            .src_x = 0,
+            .src_y = 0,
+            .src_w = ((int32_t) src_size.x) << 16,
+            .src_h = ((int32_t) src_size.y) << 16,
+            .dst_x = (int32_t) dst_rect.offset.x,
+            .dst_y = (int32_t) dst_rect.offset.y,
+            .dst_w = (uint32_t) dst_rect.size.x,
+            .dst_h = (uint32_t) dst_rect.size.y,
+            .has_rotation = true,
+            .rotation = PLANE_TRANSFORM_ROTATE_0,
+            .enforce_rotation = false,
+            .has_in_fence_fd = false,
+            .in_fence_fd = 0,
+        },
+        noop_fb_release,
+        NULL,
+        NULL,
+        NULL
+    );
+    if (ok != 0) {
+        goto out_unref_builder;
+    }
+
+    struct kms_req *req = kms_req_builder_build(builder);
+    if (req == NULL) {
+        ok = ENOMEM;
+        goto out_unref_builder;
+    }
+
+    ok = kms_req_test(req);
+    kms_req_unref(req);
+
+out_unref_builder:
+    kms_req_builder_unref(builder);
+
+out_rm_fb:
+    drmdev_rm_fb(drmdev, fb_id);
+    drmdev_destroy_dumb_buffer(drmdev, gem_handle);
+    return ok;
+}
+
+bool window_configure_logical_size(struct window *window, struct vec2i logical_size) {
+    ASSERT_NOT_NULL(window);
+
+    if (logical_size.x <= 0 || logical_size.y <= 0) {
+        return false;
+    }
+
+    window_lock(window);
+
+    if (window->render_surface != NULL) {
+        LOG_ERROR("Cannot configure logical render size after render surface creation.\n");
+        window_unlock(window);
+        return false;
+    }
+
+    struct vec2i disp_size = VEC2I((int) window->display_size.x, (int) window->display_size.y);
+    bool rotated = window->rotation.rotate_90 || window->rotation.rotate_270;
+    struct vec2i surface_size_i = rotated ? VEC2I(logical_size.y, logical_size.x) : logical_size;
+
+    if (surface_size_i.x == disp_size.x && surface_size_i.y == disp_size.y) {
+        window_unlock(window);
+        return true;
+    }
+
+    struct aa_rect pres_rect = gizlet_compute_aspect_fit_rect(surface_size_i, disp_size);
+    if (pres_rect.size.x <= 0.0 || pres_rect.size.y <= 0.0) {
+        window_unlock(window);
+        return false;
+    }
+
+    if (window->kms.drmdev != NULL) {
+        int probe_ok = probe_kms_plane_scaling(window, surface_size_i, pres_rect);
+        if (probe_ok != 0) {
+            LOG_ERROR(
+                "DRM plane does not support hardware scaling from %dx%d to %dx%d (%s); "
+                "falling back to native resolution %dx%d.\n",
+                surface_size_i.x,
+                surface_size_i.y,
+                (int) pres_rect.size.x,
+                (int) pres_rect.size.y,
+                strerror(probe_ok),
+                disp_size.x,
+                disp_size.y
+            );
+            window_unlock(window);
+            return false;
+        }
+    }
+
+    struct mat3f surface_to_view, view_to_surface;
+    fill_view_matrices(window->rotation, surface_size_i.x, surface_size_i.y, &surface_to_view, &view_to_surface);
+
+    double sx = pres_rect.size.x / (double) surface_size_i.x;
+    double sy = pres_rect.size.y / (double) surface_size_i.y;
+    double inv_sx = (double) surface_size_i.x / pres_rect.size.x;
+    double inv_sy = (double) surface_size_i.y / pres_rect.size.y;
+
+    struct mat3f surface_to_display = {
+        .scaleX = sx,
+        .skewX = 0.0,
+        .transX = pres_rect.offset.x,
+        .skewY = 0.0,
+        .scaleY = sy,
+        .transY = pres_rect.offset.y,
+        .pers0 = 0.0,
+        .pers1 = 0.0,
+        .pers2 = 1.0,
+    };
+    struct mat3f display_to_surface = {
+        .scaleX = inv_sx,
+        .skewX = 0.0,
+        .transX = -pres_rect.offset.x * inv_sx,
+        .skewY = 0.0,
+        .scaleY = inv_sy,
+        .transY = -pres_rect.offset.y * inv_sy,
+        .pers0 = 0.0,
+        .pers1 = 0.0,
+        .pers2 = 1.0,
+    };
+
+    window->view_size = VEC2F(logical_size.x, logical_size.y);
+    window->surface_size = VEC2F(surface_size_i.x, surface_size_i.y);
+    window->presentation_rect = pres_rect;
+    window->surface_transform = view_to_surface;
+    window->view_to_display_transform = multiply_mat3f(surface_to_display, view_to_surface);
+    window->display_to_view_transform = multiply_mat3f(surface_to_view, display_to_surface);
+    if (window->has_dimensions) {
+        window->pixel_ratio = (10.0 * window->surface_size.x) / (window->width_mm * 38.0);
+    }
+
+    LOG_DEBUG(
+        "Configured logical render size %dx%d (surface %dx%d -> display %d,%d+%dx%d on %dx%d, dpr %.3f)\n",
+        logical_size.x,
+        logical_size.y,
+        surface_size_i.x,
+        surface_size_i.y,
+        (int) pres_rect.offset.x,
+        (int) pres_rect.offset.y,
+        (int) pres_rect.size.x,
+        (int) pres_rect.size.y,
+        disp_size.x,
+        disp_size.y,
+        window->pixel_ratio
+    );
+
+    window_unlock(window);
+    return true;
+}
+
 struct view_geometry window_get_view_geometry(struct window *window) {
     ASSERT_NOT_NULL(window);
 
     window_lock(window);
     struct view_geometry geometry = {
         .view_size = window->view_size,
+        .surface_size = window->surface_size,
         .display_size = window->display_size,
+        .presentation_rect = window->presentation_rect,
+        .surface_transform = window->surface_transform,
         .display_to_view_transform = window->display_to_view_transform,
         .view_to_display_transform = window->view_to_display_transform,
         .device_pixel_ratio = window->pixel_ratio,
@@ -1104,12 +1337,16 @@ static void on_present_frame(void *userdata) {
 
     frame = userdata;
 
-    TRACER_BEGIN(frame->tracer, "kms_req_commit_nonblocking");
-    ok = kms_req_commit_blocking(frame->req, NULL);
-    TRACER_END(frame->tracer, "kms_req_commit_nonblocking");
+    uint64_t commit_start_ns = gizlet_perf_enabled() ? gizlet_perf_now_ns() : 0;
+    TRACER_BEGIN(frame->tracer, "kms_req_present");
+    ok = kms_req_present(frame->req, NULL, NULL, NULL);
+    TRACER_END(frame->tracer, "kms_req_present");
 
     if (ok != 0) {
         LOG_ERROR("Could not commit frame request.\n");
+    } else if (gizlet_perf_enabled()) {
+        uint64_t commit_end_ns = gizlet_perf_now_ns();
+        gizlet_perf_record_present(commit_end_ns >= commit_start_ns ? commit_end_ns - commit_start_ns : 0);
     }
 
     tracer_unref(frame->tracer);
@@ -1375,9 +1612,10 @@ static struct render_surface *kms_window_get_render_surface_internal(struct wind
 
     if (!has_size) {
         // Flutter wants a render surface, but hasn't told us the backing store dimensions yet.
-        // Just make a good guess about the dimensions.
+        // Use the configured backing-store surface size (logical render size if configured,
+        // otherwise native physical mode dimensions).
         LOG_DEBUG("Flutter requested render surface before supplying surface dimensions.\n");
-        size = VEC2I(window->kms.mode->hdisplay, window->kms.mode->vdisplay);
+        size = vec2f_round_to_integer(window->surface_size);
     }
 
     enum pixfmt pixel_format;
@@ -1704,7 +1942,7 @@ static struct render_surface *dummy_window_get_render_surface_internal(struct wi
     ASSERT_NOT_NULL(window);
 
     if (!has_size) {
-        size = vec2f_round_to_integer(window->view_size);
+        size = vec2f_round_to_integer(window->surface_size);
     }
 
     if (window->render_surface != NULL) {
@@ -1818,13 +2056,23 @@ static int dummy_window_set_cursor_locked(
 ) {
     ASSERT_NOT_NULL(window);
 
-    (void) window;
     (void) has_enabled;
     (void) enabled;
     (void) has_kind;
     (void) kind;
-    (void) has_pos;
-    (void) pos;
+
+    if (has_pos) {
+        window->cursor_pos = pos;
+    }
 
     return 0;
+}
+
+struct vec2i window_get_cursor_pos(struct window *window) {
+    ASSERT_NOT_NULL(window);
+
+    window_lock(window);
+    struct vec2i pos = window->cursor_pos;
+    window_unlock(window);
+    return pos;
 }

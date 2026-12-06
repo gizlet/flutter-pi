@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "gizlet_perf.h"
 #include "pixel_format.h"
 #include "util/asserts.h"
 #include "util/bitset.h"
@@ -119,6 +121,14 @@ struct drmdev {
         void_callback_t destroy_callback;
 
         struct kms_req *last_flipped;
+        struct kms_req *pending_req;
+
+        bool flip_pending;
+        uint64_t flip_commit_ns;
+        struct kms_req *queued;
+        kms_scanout_cb_t queued_scanout_cb;
+        void *queued_userdata;
+        void_callback_t queued_destroy_cb;
     } per_crtc_state[32];
 
     int master_fd;
@@ -1211,7 +1221,21 @@ struct drmdev *drmdev_new_from_path(const char *path, const struct drmdev_interf
 static void drmdev_destroy(struct drmdev *drmdev) {
     assert(refcount_is_zero(&drmdev->n_refs));
 
-    drmdev->interface.close(drmdev->master_fd, drmdev->master_fd_metadata, drmdev->userdata);
+    for (size_t i = 0; i < ARRAY_SIZE(drmdev->per_crtc_state); i++) {
+        assert(drmdev->per_crtc_state[i].queued == NULL);
+        assert(drmdev->per_crtc_state[i].pending_req == NULL);
+        assert(drmdev->per_crtc_state[i].last_flipped == NULL);
+        if (drmdev->per_crtc_state[i].destroy_callback != NULL) {
+            drmdev->per_crtc_state[i].destroy_callback(drmdev->per_crtc_state[i].userdata);
+            drmdev->per_crtc_state[i].scanout_callback = NULL;
+            drmdev->per_crtc_state[i].userdata = NULL;
+            drmdev->per_crtc_state[i].destroy_callback = NULL;
+        }
+    }
+
+    if (drmdev->master_fd >= 0) {
+        drmdev->interface.close(drmdev->master_fd, drmdev->master_fd_metadata, drmdev->userdata);
+    }
     close(drmdev->event_fd);
     gbm_device_destroy(drmdev->gbm_device);
     free_planes(drmdev->planes, drmdev->n_planes);
@@ -1331,6 +1355,14 @@ void drmdev_unmap_dumb_buffer(struct drmdev *drmdev, void *map, size_t size) {
     }
 }
 
+static int kms_req_commit_locked(
+    struct kms_req *req,
+    bool blocking,
+    kms_scanout_cb_t scanout_cb,
+    void *userdata,
+    void_callback_t destroy_cb
+);
+
 static void
 drmdev_on_page_flip_locked(int fd, unsigned int sequence, unsigned int tv_sec, unsigned int tv_usec, unsigned int crtc_id, void *userdata) {
     struct kms_req_builder *builder;
@@ -1356,14 +1388,31 @@ drmdev_on_page_flip_locked(int fd, unsigned int sequence, unsigned int tv_sec, u
 
     ASSERT_NOT_NULL_MSG(crtc, "Invalid CRTC id");
 
-    if (drmdev->per_crtc_state[crtc->index].scanout_callback != NULL) {
-        uint64_t vblank_ns = tv_sec * 1000000000ull + tv_usec * 1000ull;
-        drmdev->per_crtc_state[crtc->index].scanout_callback(drmdev, vblank_ns, drmdev->per_crtc_state[crtc->index].userdata);
+    if (drmdev->per_crtc_state[crtc->index].flip_commit_ns != 0) {
+        uint64_t now_ns = gizlet_perf_now_ns();
+        if (now_ns >= drmdev->per_crtc_state[crtc->index].flip_commit_ns) {
+            gizlet_perf_record_flip(now_ns - drmdev->per_crtc_state[crtc->index].flip_commit_ns);
+        }
+        drmdev->per_crtc_state[crtc->index].flip_commit_ns = 0;
+    }
+    drmdev->per_crtc_state[crtc->index].flip_pending = false;
+    if (drmdev->per_crtc_state[crtc->index].pending_req == req) {
+        drmdev->per_crtc_state[crtc->index].pending_req = NULL;
+    }
 
-        // clear the scanout callback
-        drmdev->per_crtc_state[crtc->index].scanout_callback = NULL;
-        drmdev->per_crtc_state[crtc->index].destroy_callback = NULL;
-        drmdev->per_crtc_state[crtc->index].userdata = NULL;
+    kms_scanout_cb_t scanout_cb = drmdev->per_crtc_state[crtc->index].scanout_callback;
+    void *cb_userdata = drmdev->per_crtc_state[crtc->index].userdata;
+    void_callback_t cb_destroy = drmdev->per_crtc_state[crtc->index].destroy_callback;
+    drmdev->per_crtc_state[crtc->index].scanout_callback = NULL;
+    drmdev->per_crtc_state[crtc->index].destroy_callback = NULL;
+    drmdev->per_crtc_state[crtc->index].userdata = NULL;
+
+    if (scanout_cb != NULL) {
+        uint64_t vblank_ns = tv_sec * 1000000000ull + tv_usec * 1000ull;
+        scanout_cb(drmdev, vblank_ns, cb_userdata);
+    }
+    if (cb_destroy != NULL) {
+        cb_destroy(cb_userdata);
     }
 
     last_flipped = &drmdev->per_crtc_state[crtc->index].last_flipped;
@@ -1375,6 +1424,27 @@ drmdev_on_page_flip_locked(int fd, unsigned int sequence, unsigned int tv_sec, u
 
     kms_req_swap_ptrs(last_flipped, req);
     kms_req_unref(req);
+
+    if (drmdev->per_crtc_state[crtc->index].queued != NULL) {
+        struct kms_req *next = drmdev->per_crtc_state[crtc->index].queued;
+        kms_scanout_cb_t next_cb = drmdev->per_crtc_state[crtc->index].queued_scanout_cb;
+        void *next_ud = drmdev->per_crtc_state[crtc->index].queued_userdata;
+        void_callback_t next_destroy = drmdev->per_crtc_state[crtc->index].queued_destroy_cb;
+
+        drmdev->per_crtc_state[crtc->index].queued = NULL;
+        drmdev->per_crtc_state[crtc->index].queued_scanout_cb = NULL;
+        drmdev->per_crtc_state[crtc->index].queued_userdata = NULL;
+        drmdev->per_crtc_state[crtc->index].queued_destroy_cb = NULL;
+
+        int ok = kms_req_commit_locked(next, false, next_cb, next_ud, next_destroy);
+        if (ok != 0) {
+            LOG_ERROR("Could not commit queued frame request: %s\n", strerror(ok));
+            if (next_destroy != NULL) {
+                next_destroy(next_ud);
+            }
+        }
+        kms_req_unref(next);
+    }
 }
 
 static int drmdev_on_modesetting_fd_ready_locked(struct drmdev *drmdev) {
@@ -1856,20 +1926,86 @@ bool drmdev_can_modeset(struct drmdev *drmdev) {
     return can_modeset;
 }
 
+static bool drmdev_has_pending_flip_locked(struct drmdev *drmdev) {
+    for (size_t i = 0; i < drmdev->n_crtcs && i < ARRAY_SIZE(drmdev->per_crtc_state); i++) {
+        if (drmdev->per_crtc_state[i].flip_pending) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void drmdev_suspend(struct drmdev *drmdev) {
     ASSERT_NOT_NULL(drmdev);
 
     drmdev_lock(drmdev);
 
-    if (drmdev->master_fd <= 0) {
+    if (drmdev->master_fd < 0) {
         LOG_ERROR("drmdev_suspend was called, but drmdev is already suspended\n");
         drmdev_unlock(drmdev);
         return;
     }
 
+    // Drop any queued frames first so page-flip completion will not submit new commits while suspending.
+    for (size_t i = 0; i < ARRAY_SIZE(drmdev->per_crtc_state); i++) {
+        if (drmdev->per_crtc_state[i].queued != NULL) {
+            void_callback_t destroy_cb = drmdev->per_crtc_state[i].queued_destroy_cb;
+            void *ud = drmdev->per_crtc_state[i].queued_userdata;
+            struct kms_req *queued = drmdev->per_crtc_state[i].queued;
+
+            drmdev->per_crtc_state[i].queued = NULL;
+            drmdev->per_crtc_state[i].queued_scanout_cb = NULL;
+            drmdev->per_crtc_state[i].queued_userdata = NULL;
+            drmdev->per_crtc_state[i].queued_destroy_cb = NULL;
+
+            if (destroy_cb != NULL) {
+                destroy_cb(ud);
+            }
+            kms_req_unref(queued);
+        }
+    }
+
+    // Drain any in-flight page flip before closing master_fd.
+    for (int attempts = 0; attempts < 10 && drmdev_has_pending_flip_locked(drmdev); attempts++) {
+        struct pollfd pfd = { .fd = drmdev->master_fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 50);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            if (drmdev_on_modesetting_fd_ready_locked(drmdev) != 0) {
+                break;
+            }
+        } else if (pr < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+
+    // Close master_fd before retiring any uncompleted page-flip event references so
+    // the kernel cannot deliver those events after we release their userdata refs.
     drmdev->interface.close(drmdev->master_fd, drmdev->master_fd_metadata, drmdev->userdata);
     drmdev->master_fd = -1;
     drmdev->master_fd_metadata = NULL;
+
+    for (size_t i = 0; i < ARRAY_SIZE(drmdev->per_crtc_state); i++) {
+        drmdev->per_crtc_state[i].flip_pending = false;
+        drmdev->per_crtc_state[i].flip_commit_ns = 0;
+        if (drmdev->per_crtc_state[i].destroy_callback != NULL) {
+            void_callback_t destroy_cb = drmdev->per_crtc_state[i].destroy_callback;
+            void *ud = drmdev->per_crtc_state[i].userdata;
+            drmdev->per_crtc_state[i].scanout_callback = NULL;
+            drmdev->per_crtc_state[i].destroy_callback = NULL;
+            drmdev->per_crtc_state[i].userdata = NULL;
+            destroy_cb(ud);
+        } else {
+            drmdev->per_crtc_state[i].scanout_callback = NULL;
+            drmdev->per_crtc_state[i].userdata = NULL;
+        }
+        if (drmdev->per_crtc_state[i].pending_req != NULL) {
+            struct kms_req *orphaned = drmdev->per_crtc_state[i].pending_req;
+            drmdev->per_crtc_state[i].pending_req = NULL;
+            kms_req_unref(orphaned);
+        }
+    }
 
     drmdev_unlock(drmdev);
 }
@@ -2755,12 +2891,13 @@ static bool drm_plane_is_active(struct drm_plane *plane) {
 }
 
 static int
-kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scanout_cb, void *userdata, void_callback_t destroy_cb) {
+kms_req_commit_locked(struct kms_req *req, bool blocking, kms_scanout_cb_t scanout_cb, void *userdata, void_callback_t destroy_cb) {
     struct kms_req_builder *builder;
     struct drm_mode_blob *mode_blob;
     uint32_t flags;
     bool internally_blocking;
     bool update_mode;
+    bool effective_blocking;
     int ok;
 
     internally_blocking = false;
@@ -2770,18 +2907,14 @@ kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
     ASSERT_NOT_NULL(req);
     builder = (struct kms_req_builder *) req;
 
-    drmdev_lock(builder->drmdev);
-
     if (builder->drmdev->master_fd < 0) {
         LOG_ERROR("Commit requested, but drmdev doesn't have a DRM master fd right now.\n");
-        ok = EBUSY;
-        goto fail_unlock;
+        return EBUSY;
     }
 
     if (!is_drm_master(builder->drmdev->master_fd)) {
         LOG_ERROR("Commit requested, but drmdev is paused right now.\n");
-        ok = EBUSY;
-        goto fail_unlock;
+        return EBUSY;
     }
 
     // only change the mode if the new mode differs from the old one
@@ -2807,13 +2940,16 @@ kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
         update_mode = true;
         mode_blob = drm_mode_blob_new(builder->drmdev->fd, &builder->mode);
         if (mode_blob == NULL) {
-            ok = EIO;
-            goto fail_unlock;
+            return EIO;
         }
     } else if (builder->unset_mode) {
         update_mode = true;
         mode_blob = NULL;
     }
+
+    // Linux drm_mode_atomic_ioctl rejects DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_ATOMIC_ALLOW_MODESET
+    // with -EINVAL. Run modeset commits synchronously and regular page flips non-blocking.
+    effective_blocking = blocking || update_mode;
 
     if (builder->use_legacy) {
         ASSERT_EQUALS(builder->layers[0].layer.dst_x, 0);
@@ -2917,13 +3053,14 @@ kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
     } else {
         /// TODO: If we can do explicit fencing, don't use the page flip event.
         /// TODO: Can we set OUT_FENCE_PTR even though we didn't set any IN_FENCE_FDs?
-        flags = DRM_MODE_PAGE_FLIP_EVENT | (blocking ? 0 : DRM_MODE_ATOMIC_NONBLOCK) | (update_mode ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0);
+        flags = DRM_MODE_PAGE_FLIP_EVENT | (effective_blocking ? 0 : DRM_MODE_ATOMIC_NONBLOCK) |
+                (update_mode ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0);
 
         // All planes that are not used by us and are connected to our CRTC
         // should be disabled.
         {
             int i;
-            BITSET_FOREACH_SET(i, builder->available_planes, 32) {
+            BITSET_FOREACH_SET(i, builder->available_planes, 128) {
                 struct drm_plane *plane = builder->drmdev->planes + i;
 
                 if (drm_plane_is_active(plane) && plane->committed_state.crtc_id == builder->crtc->id) {
@@ -3007,10 +3144,17 @@ kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
     }
 
     // update struct drm_connector.committed_state
-    builder->connector->committed_state.crtc_id = builder->crtc->id;
+    if (builder->connector != NULL) {
+        builder->connector->committed_state.crtc_id = builder->crtc->id;
+    }
     // builder->connector->committed_state.encoder_id = 0;
 
     drmdev_set_scanout_callback_locked(builder->drmdev, builder->crtc->id, scanout_cb, userdata, destroy_cb);
+    builder->drmdev->per_crtc_state[builder->crtc->index].flip_pending = true;
+    builder->drmdev->per_crtc_state[builder->crtc->index].flip_commit_ns = gizlet_perf_enabled() ? gizlet_perf_now_ns() : 0;
+    if (!internally_blocking) {
+        builder->drmdev->per_crtc_state[builder->crtc->index].pending_req = req;
+    }
 
     if (internally_blocking) {
         uint64_t sequence = 0;
@@ -3021,7 +3165,7 @@ kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
         if (ok != 0) {
             ok = errno;
             LOG_ERROR("Could not get vblank timestamp. drmCrtcGetSequence: %s\n", strerror(ok));
-            goto fail_unref_builder;
+            goto fail_unset_scanout_callback;
         }
 
         drmdev_on_page_flip_locked(
@@ -3032,7 +3176,7 @@ kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
             builder->crtc->id,
             kms_req_ref(req)
         );
-    } else if (blocking) {
+    } else if (effective_blocking) {
         // handle the page-flip event here, rather than via the eventfd
         ok = drmdev_on_modesetting_fd_ready_locked(builder->drmdev);
         if (ok != 0) {
@@ -3041,15 +3185,15 @@ kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
         }
     }
 
-    drmdev_unlock(builder->drmdev);
-
     return 0;
 
 fail_unset_scanout_callback:
+    builder->drmdev->per_crtc_state[builder->crtc->index].flip_pending = false;
+    builder->drmdev->per_crtc_state[builder->crtc->index].flip_commit_ns = 0;
     builder->drmdev->per_crtc_state[builder->crtc->index].scanout_callback = NULL;
     builder->drmdev->per_crtc_state[builder->crtc->index].destroy_callback = NULL;
     builder->drmdev->per_crtc_state[builder->crtc->index].userdata = NULL;
-    goto fail_unlock;
+    return ok;
 
 fail_unref_builder:
     kms_req_builder_unref(builder);
@@ -3058,9 +3202,20 @@ fail_maybe_destroy_mode_blob:
     if (mode_blob != NULL)
         drm_mode_blob_destroy(mode_blob);
 
-fail_unlock:
-    drmdev_unlock(builder->drmdev);
+    return ok;
+}
 
+static int
+kms_req_commit_common(struct kms_req *req, bool blocking, kms_scanout_cb_t scanout_cb, void *userdata, void_callback_t destroy_cb) {
+    struct kms_req_builder *builder;
+    int ok;
+
+    ASSERT_NOT_NULL(req);
+    builder = (struct kms_req_builder *) req;
+
+    drmdev_lock(builder->drmdev);
+    ok = kms_req_commit_locked(req, blocking, scanout_cb, userdata, destroy_cb);
+    drmdev_unlock(builder->drmdev);
     return ok;
 }
 
@@ -3095,4 +3250,139 @@ int kms_req_commit_blocking(struct kms_req *req, uint64_t *vblank_ns_out) {
 
 int kms_req_commit_nonblocking(struct kms_req *req, kms_scanout_cb_t scanout_cb, void *userdata, void_callback_t destroy_cb) {
     return kms_req_commit_common(req, false, scanout_cb, userdata, destroy_cb);
+}
+
+int kms_req_present(struct kms_req *req, kms_scanout_cb_t scanout_cb, void *userdata, void_callback_t destroy_cb) {
+    struct kms_req_builder *builder;
+    struct drmdev *drmdev;
+    int ok;
+
+    ASSERT_NOT_NULL(req);
+    builder = (struct kms_req_builder *) req;
+    drmdev = builder->drmdev;
+
+    drmdev_lock(drmdev);
+
+    if (drmdev->master_fd < 0 || !is_drm_master(drmdev->master_fd)) {
+        drmdev_unlock(drmdev);
+        return EBUSY;
+    }
+
+    if (drmdev->per_crtc_state[builder->crtc->index].flip_pending) {
+        if (drmdev->per_crtc_state[builder->crtc->index].queued != NULL) {
+            void_callback_t old_destroy = drmdev->per_crtc_state[builder->crtc->index].queued_destroy_cb;
+            void *old_userdata = drmdev->per_crtc_state[builder->crtc->index].queued_userdata;
+            struct kms_req *old_queued = drmdev->per_crtc_state[builder->crtc->index].queued;
+
+            drmdev->per_crtc_state[builder->crtc->index].queued = NULL;
+            drmdev->per_crtc_state[builder->crtc->index].queued_scanout_cb = NULL;
+            drmdev->per_crtc_state[builder->crtc->index].queued_userdata = NULL;
+            drmdev->per_crtc_state[builder->crtc->index].queued_destroy_cb = NULL;
+
+            if (old_destroy != NULL) {
+                old_destroy(old_userdata);
+            }
+            kms_req_unref(old_queued);
+            gizlet_perf_record_dropped_frame();
+        }
+
+        drmdev->per_crtc_state[builder->crtc->index].queued = kms_req_ref(req);
+        drmdev->per_crtc_state[builder->crtc->index].queued_scanout_cb = scanout_cb;
+        drmdev->per_crtc_state[builder->crtc->index].queued_userdata = userdata;
+        drmdev->per_crtc_state[builder->crtc->index].queued_destroy_cb = destroy_cb;
+        drmdev_unlock(drmdev);
+        return 0;
+    }
+
+    ok = kms_req_commit_locked(req, false, scanout_cb, userdata, destroy_cb);
+    drmdev_unlock(drmdev);
+    return ok;
+}
+
+int kms_req_test(struct kms_req *req) {
+    struct kms_req_builder *builder;
+    struct drm_mode_blob *mode_blob = NULL;
+    drmModeAtomicReq *test_req = NULL;
+    bool update_mode = false;
+    uint32_t flags;
+    int ok;
+
+    ASSERT_NOT_NULL(req);
+    builder = (struct kms_req_builder *) req;
+
+    drmdev_lock(builder->drmdev);
+
+    if (builder->drmdev->master_fd < 0 || !is_drm_master(builder->drmdev->master_fd)) {
+        ok = EBUSY;
+        goto out_unlock;
+    }
+
+    if (builder->use_legacy || builder->req == NULL) {
+        ok = ENOTSUP;
+        goto out_unlock;
+    }
+
+    test_req = drmModeAtomicDuplicate(builder->req);
+    if (test_req == NULL) {
+        ok = ENOMEM;
+        goto out_unlock;
+    }
+
+    bool upload_mode = false;
+    if (builder->has_mode) {
+        if (!builder->crtc->committed_state.has_mode) {
+            upload_mode = true;
+        } else if (memcmp(&builder->crtc->committed_state.mode, &builder->mode, sizeof(drmModeModeInfo)) != 0) {
+            upload_mode = true;
+        }
+    }
+
+    if (upload_mode) {
+        update_mode = true;
+        mode_blob = drm_mode_blob_new(builder->drmdev->fd, &builder->mode);
+        if (mode_blob == NULL) {
+            ok = EIO;
+            goto out_free_req;
+        }
+    } else if (builder->unset_mode) {
+        update_mode = true;
+    }
+
+    {
+        int i;
+        BITSET_FOREACH_SET(i, builder->available_planes, 128) {
+            struct drm_plane *plane = builder->drmdev->planes + i;
+
+            if (drm_plane_is_active(plane) && plane->committed_state.crtc_id == builder->crtc->id) {
+                drmModeAtomicAddProperty(test_req, plane->id, plane->ids.crtc_id, 0);
+                drmModeAtomicAddProperty(test_req, plane->id, plane->ids.fb_id, 0);
+            }
+        }
+    }
+
+    if (builder->connector != NULL) {
+        drmModeAtomicAddProperty(test_req, builder->connector->id, builder->connector->ids.crtc_id, builder->crtc->id);
+    }
+
+    if (update_mode) {
+        drmModeAtomicAddProperty(test_req, builder->crtc->id, builder->crtc->ids.mode_id, mode_blob != NULL ? mode_blob->blob_id : 0);
+    }
+
+    flags = DRM_MODE_ATOMIC_TEST_ONLY | (update_mode ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0);
+    if (drmModeAtomicCommit(builder->drmdev->master_fd, test_req, flags, NULL) != 0) {
+        ok = errno != 0 ? errno : EINVAL;
+    } else {
+        ok = 0;
+    }
+
+    if (mode_blob != NULL) {
+        drm_mode_blob_destroy(mode_blob);
+    }
+
+out_free_req:
+    drmModeAtomicFree(test_req);
+
+out_unlock:
+    drmdev_unlock(builder->drmdev);
+    return ok;
 }

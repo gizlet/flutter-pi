@@ -144,6 +144,9 @@ struct flutterpi_cmdline_args {
 
     bool has_drm_fd;
     int drm_fd;
+
+    bool has_logical_size;
+    struct vec2i logical_size;
 };
 
 int flutterpi_fill_view_properties(bool has_orientation, enum device_orientation orientation, bool has_rotation, int rotation);

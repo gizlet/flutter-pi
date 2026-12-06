@@ -43,6 +43,8 @@
 #include "compositor_ng.h"
 #include "filesystem_layout.h"
 #include "frame_scheduler.h"
+#include "gizlet_config.h"
+#include "gizlet_perf.h"
 #include "keyboard.h"
 #include "locales.h"
 #include "modesetting.h"
@@ -143,6 +145,11 @@ OPTIONS:\n\
                              in pixels.\n\
 \n\
   --drm-fd                   An opened and valid DRM file descriptor\n\
+\n\
+  --logical-size WxH         Render Flutter at logical resolution WxH and\n\
+                             hardware-scale via DRM/KMS to fit the display.\n\
+                             Can also be set via GIZLET_LOGICAL_SIZE or\n\
+                             <bundle>/flutter-pi.conf (logical_size=WxH).\n\
 \n\
   -h, --help                 Show this help and exit.\n\
 \n\
@@ -584,7 +591,7 @@ UNUSED static FlutterTransformation on_get_transformation(void *userdata) {
 
     compositor_get_view_geometry(flutterpi->compositor, &geometry);
 
-    return MAT3F_AS_FLUTTER_TRANSFORM(geometry.view_to_display_transform);
+    return MAT3F_AS_FLUTTER_TRANSFORM(geometry.surface_transform);
 }
 
 atomic_int_least64_t platform_task_counter = 0;
@@ -1423,6 +1430,8 @@ static int flutterpi_run(struct flutterpi *flutterpi) {
         goto fail_deinitialize_engine;
     }
 
+    gizlet_perf_mark_engine_ready();
+
     ok = locales_add_to_fl_engine(flutterpi->locales, engine, procs->UpdateLocales);
     if (ok != 0) {
         goto fail_shutdown_engine;
@@ -1866,6 +1875,8 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
     // start parsing from the first argument, in case this is called multiple times.
     optind = 1;
 
+    enum { OPT_LOGICAL_SIZE = 256 };
+
     struct option long_options[] = {
         { "release", no_argument, &runtime_mode_int, FLUTTER_RUNTIME_MODE_RELEASE },
         { "profile", no_argument, &runtime_mode_int, FLUTTER_RUNTIME_MODE_PROFILE },
@@ -1879,6 +1890,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
         { "dummy-display", no_argument, &dummy_display_int, 1 },
         { "dummy-display-size", required_argument, NULL, 's' },
         { "drm-fd", required_argument, NULL, 'f' },
+        { "logical-size", required_argument, NULL, OPT_LOGICAL_SIZE },
         { 0, 0, 0, 0 },
     };
     memset(result_out, 0, sizeof *result_out);
@@ -1889,6 +1901,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
     result_out->has_pixel_format = false;
     result_out->has_runtime_mode = false;
     result_out->has_drm_fd = false;
+    result_out->has_logical_size = false;
     result_out->bundle_path = NULL;
     result_out->engine_argc = 0;
     result_out->engine_argv = NULL;
@@ -2004,12 +2017,21 @@ valid_format:
             case 'f':;  // --drm-fd
                 char *drm_fd = strdup(optarg);
                 int fd = atoi(drm_fd);
-                if(fd <= 0){
+                free(drm_fd);
+                if (fd <= 0) {
                     LOG_ERROR("ERROR: Invalid argument for --drm-fd passed.\n");
                     return false;
                 }
                 result_out->has_drm_fd = true;
                 result_out->drm_fd = fd;
+                break;
+
+            case OPT_LOGICAL_SIZE:;
+                if (!gizlet_parse_size_string(optarg, &result_out->logical_size)) {
+                    LOG_ERROR("ERROR: Invalid argument for --logical-size passed (expected WxH, e.g. 640x480).\n");
+                    return false;
+                }
+                result_out->has_logical_size = true;
                 break;
 
             case 'h': printf("%s", usage); return false;
@@ -2481,6 +2503,8 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
         }
     }
 
+    gizlet_perf_mark_drm_ready();
+
     tracer = tracer_new_with_stubs();
     if (tracer == NULL) {
         LOG_ERROR("Couldn't create event tracer.\n");
@@ -2536,6 +2560,8 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
         goto fail_unref_scheduler;
     }
 
+    gizlet_perf_mark_egl_ready();
+
     if (cmd_args.dummy_display) {
         window = dummy_window_new(
             tracer,
@@ -2576,6 +2602,17 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
         }
     }
 
+    struct vec2i resolved_logical_size;
+    if (gizlet_resolve_logical_size(
+            cmd_args.has_logical_size,
+            cmd_args.logical_size,
+            getenv("GIZLET_LOGICAL_SIZE"),
+            bundle_path,
+            &resolved_logical_size
+        )) {
+        window_configure_logical_size(window, resolved_logical_size);
+    }
+
     compositor = compositor_new(tracer, window);
     if (compositor == NULL) {
         LOG_ERROR("Couldn't create compositor.\n");
@@ -2592,6 +2629,16 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     }
 
     compositor_get_view_geometry(compositor, &geometry);
+    gizlet_perf_set_geometry(
+        (int) geometry.view_size.x,
+        (int) geometry.view_size.y,
+        (int) geometry.display_size.x,
+        (int) geometry.display_size.y,
+        (int) geometry.presentation_rect.offset.x,
+        (int) geometry.presentation_rect.offset.y,
+        (int) geometry.presentation_rect.size.x,
+        (int) geometry.presentation_rect.size.y
+    );
 
     static const struct user_input_interface user_input_interface = {
         .on_flutter_pointer_event = on_flutter_pointer_event,
