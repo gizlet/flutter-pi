@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,6 +12,8 @@
 #include <gst/video/video.h>
 
 #include "flutter-pi.h"
+#include "gizlet_perf.h"
+#include "modesetting.h"
 #include "texture_registry.h"
 
 // This will error if we don't have EGL / OpenGL ES support.
@@ -18,6 +21,7 @@
 #include "plugins/gstreamer_video_player.h"
 #include "util/logging.h"
 #include "util/refcounting.h"
+#include "window.h"
 
 #define MAX_N_PLANES 4
 
@@ -547,16 +551,28 @@ static bool calculate_plane_size(UNUSED const GstVideoInfo *info, UNUSED int pla
 }
 #endif
 
-static int
-get_plane_infos(GstBuffer *buffer, const GstVideoInfo *info, struct gbm_device *gbm_device, struct plane_info plane_infos[MAX_N_PLANES]) {
+static int get_plane_infos(
+    GstBuffer *buffer,
+    const GstVideoInfo *info,
+    struct gbm_device *gbm_device,
+    struct plane_info plane_infos[MAX_N_PLANES],
+    bool require_dmabuf,
+    bool *all_dmabuf_out
+) {
     GstVideoMeta *meta;
     GstMemory *memory;
+    GstMemory *copied_mems[MAX_N_PLANES] = { NULL };
+    int copied_fds[MAX_N_PLANES] = { -1, -1, -1, -1 };
     gboolean gst_ok;
     size_t plane_sizes[4] = { 0 };
     bool has_plane_sizes;
+    bool all_dmabuf = true;
     int n_planes;
 
     n_planes = GST_VIDEO_INFO_N_PLANES(info);
+    if (n_planes <= 0 || n_planes > MAX_N_PLANES) {
+        return EINVAL;
+    }
 
     // There's so many ways to get the plane sizes.
     // 1. Preferably we should use the video meta.
@@ -620,6 +636,11 @@ get_plane_infos(GstBuffer *buffer, const GstVideoInfo *info, struct gbm_device *
         }
 
         if (n_memories != 1) {
+            if (require_dmabuf || gbm_device == NULL) {
+                ok = ENOTSUP;
+                goto fail_close_fds;
+            }
+            all_dmabuf = false;
             ok = dup_gst_buffer_range_as_dmabuf(gbm_device, buffer, memory_index, n_memories);
             if (ok < 0) {
                 LOG_ERROR("Could not duplicate gstreamer buffer range as dmabuf.\n");
@@ -646,20 +667,42 @@ get_plane_infos(GstBuffer *buffer, const GstVideoInfo *info, struct gbm_device *
                 }
 
                 plane_infos[i].fd = ok;
+                offset_in_memory += memory->offset;
             } else {
-                /// TODO: When duping, duplicate all non-dmabuf memories into one
-                /// gbm buffer instead.
-                ok = dup_gst_memory_as_dmabuf(gbm_device, memory);
-                if (ok < 0) {
-                    LOG_ERROR("Could not duplicate gstreamer memory as dmabuf.\n");
-                    ok = EIO;
+                if (require_dmabuf || gbm_device == NULL) {
+                    ok = ENOTSUP;
                     goto fail_close_fds;
+                }
+                all_dmabuf = false;
+
+                int existing_fd = -1;
+                for (int k = 0; k < i; k++) {
+                    if (copied_mems[k] == memory && copied_fds[k] >= 0) {
+                        existing_fd = copied_fds[k];
+                        break;
+                    }
+                }
+
+                if (existing_fd >= 0) {
+                    ok = dup(existing_fd);
+                    if (ok < 0) {
+                        ok = errno;
+                        LOG_ERROR("Could not dup copied plane dmabuf fd. dup: %s\n", strerror(ok));
+                        goto fail_close_fds;
+                    }
+                } else {
+                    ok = dup_gst_memory_as_dmabuf(gbm_device, memory);
+                    if (ok < 0) {
+                        LOG_ERROR("Could not duplicate gstreamer memory as dmabuf.\n");
+                        ok = EIO;
+                        goto fail_close_fds;
+                    }
+                    copied_mems[i] = memory;
+                    copied_fds[i] = ok;
                 }
 
                 plane_infos[i].fd = ok;
             }
-
-            offset_in_memory += memory->offset;
         }
 
         plane_infos[i].offset = offset_in_memory;
@@ -673,12 +716,15 @@ get_plane_infos(GstBuffer *buffer, const GstVideoInfo *info, struct gbm_device *
         continue;
 
 fail_close_fds:
-        for (int j = i - 1; j > 0; j--) {
-            close(plane_infos[i].fd);
+        for (int j = i - 1; j >= 0; j--) {
+            close(plane_infos[j].fd);
         }
         return ok;
     }
 
+    if (all_dmabuf_out != NULL) {
+        *all_dmabuf_out = all_dmabuf;
+    }
     return 0;
 }
 
@@ -888,12 +934,15 @@ format_supported:
     egl_horizontal_chroma_siting = egl_horizontal_chroma_siting_from_gst_info(info);
     egl_vertical_chroma_siting = egl_vertical_chroma_siting_from_gst_info(info);
 
+    uint64_t upload_start_ns = gizlet_perf_enabled() ? gizlet_perf_now_ns() : 0;
+    bool is_zero_copy = false;
+
     frame = malloc(sizeof *frame);
     if (frame == NULL) {
         return NULL;
     }
 
-    ok = get_plane_infos(buffer, info, interface->gbm_device, planes);
+    ok = get_plane_infos(buffer, info, interface->gbm_device, planes, false, &is_zero_copy);
     if (ok != 0) {
         goto fail_free_frame;
     }
@@ -1105,10 +1154,20 @@ format_supported:
     frame->gl_frame.format = GL_RGBA8_OES;
     frame->gl_frame.width = 0;
     frame->gl_frame.height = 0;
+
+    if (gizlet_perf_enabled()) {
+        uint64_t upload_end_ns = gizlet_perf_now_ns();
+        gizlet_perf_record_video_frame(
+            upload_end_ns >= upload_start_ns ? upload_end_ns - upload_start_ns : 0,
+            is_zero_copy,
+            false
+        );
+    }
+
     return frame;
 
 fail_unbind_texture:
-    glBindTexture(texture, 0);
+    glBindTexture(target, 0);
 
 fail_delete_texture:
     glDeleteTextures(1, &texture);
@@ -1158,4 +1217,189 @@ void frame_destroy(struct video_frame *frame) {
 
 const struct gl_texture_frame *frame_get_gl_frame(struct video_frame *frame) {
     return &frame->gl_frame;
+}
+
+static bool drm_color_encoding_from_gst_info(const GstVideoInfo *info, enum drm_color_encoding *encoding_out) {
+    if (!GST_VIDEO_INFO_IS_YUV(info)) {
+        return false;
+    }
+
+    switch (GST_VIDEO_INFO_COLORIMETRY(info).matrix) {
+        case GST_VIDEO_COLOR_MATRIX_BT601:
+        case GST_VIDEO_COLOR_MATRIX_SMPTE240M:
+            *encoding_out = kBt601_DrmColorEncoding;
+            return true;
+        case GST_VIDEO_COLOR_MATRIX_BT709:
+            *encoding_out = kBt709_DrmColorEncoding;
+            return true;
+        case GST_VIDEO_COLOR_MATRIX_BT2020:
+            *encoding_out = kBt2020_DrmColorEncoding;
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool drm_color_range_from_gst_info(const GstVideoInfo *info, enum drm_color_range *range_out) {
+    if (!GST_VIDEO_INFO_IS_YUV(info)) {
+        return false;
+    }
+
+    switch (GST_VIDEO_INFO_COLORIMETRY(info).range) {
+        case GST_VIDEO_COLOR_RANGE_16_235:
+            *range_out = kLimited_DrmColorRange;
+            return true;
+        case GST_VIDEO_COLOR_RANGE_0_255:
+            *range_out = kFull_DrmColorRange;
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct overlay_fb_holder {
+    struct drmdev *drmdev;
+    uint32_t fb_id;
+    GstSample *sample;
+};
+
+static void on_release_overlay_fb(void *userdata) {
+    struct overlay_fb_holder *holder = userdata;
+    if (holder == NULL) {
+        return;
+    }
+
+    if (holder->drmdev != NULL && holder->fb_id != 0) {
+        drmdev_rm_fb_raw(holder->drmdev, holder->fb_id);
+    }
+    if (holder->sample != NULL) {
+        gst_sample_unref(holder->sample);
+    }
+    if (holder->drmdev != NULL) {
+        drmdev_unref(holder->drmdev);
+    }
+    free(holder);
+}
+
+int frame_present_drm_overlay(struct window *window, void *overlay_owner, GstSample *sample, const GstVideoInfo *info) {
+    struct plane_info planes[MAX_N_PLANES];
+    GstVideoInfo local_info;
+    GstBuffer *buffer;
+    struct drmdev *drmdev;
+    uint32_t drm_format;
+    int width, height, n_planes;
+    int ok;
+
+    if (window == NULL || overlay_owner == NULL || sample == NULL) {
+        return EINVAL;
+    }
+
+    if (!window_supports_video_overlay(window)) {
+        return ENOTSUP;
+    }
+
+    drmdev = window_get_drmdev(window);
+    if (drmdev == NULL) {
+        return ENOTSUP;
+    }
+
+    buffer = gst_sample_get_buffer(sample);
+    if (buffer == NULL) {
+        return EINVAL;
+    }
+
+    if (info == NULL) {
+        GstCaps *caps = gst_sample_get_caps(sample);
+        if (caps == NULL || !gst_video_info_from_caps(&local_info, caps)) {
+            return EINVAL;
+        }
+        info = &local_info;
+    }
+
+    width = GST_VIDEO_INFO_WIDTH(info);
+    height = GST_VIDEO_INFO_HEIGHT(info);
+    n_planes = GST_VIDEO_INFO_N_PLANES(info);
+    if (width <= 0 || height <= 0 || n_planes <= 0 || n_planes > MAX_N_PLANES) {
+        return EINVAL;
+    }
+
+    drm_format = drm_format_from_gst_info(info);
+    if (drm_format == DRM_FORMAT_INVALID) {
+        return ENOTSUP;
+    }
+
+    uint64_t start_ns = gizlet_perf_enabled() ? gizlet_perf_now_ns() : 0;
+
+    bool is_zero_copy = false;
+    ok = get_plane_infos(buffer, info, NULL, planes, true, &is_zero_copy);
+    if (ok != 0) {
+        return ok;
+    }
+
+    int fds[4] = { -1, -1, -1, -1 };
+    uint32_t pitches[4] = { 0, 0, 0, 0 };
+    uint32_t offsets[4] = { 0, 0, 0, 0 };
+    for (int i = 0; i < n_planes; i++) {
+        fds[i] = planes[i].fd;
+        pitches[i] = planes[i].pitch;
+        offsets[i] = planes[i].offset;
+    }
+
+    uint32_t fb_id = drmdev_add_fb_from_dmabuf_fourcc(
+        drmdev,
+        (uint32_t) width,
+        (uint32_t) height,
+        drm_format,
+        n_planes,
+        fds,
+        pitches,
+        offsets,
+        false,
+        NULL
+    );
+
+    // Close temporary duped fds; the kernel FB and referenced GstSample keep the DMA-BUF alive.
+    for (int i = 0; i < n_planes; i++) {
+        close(planes[i].fd);
+    }
+
+    if (fb_id == 0) {
+        return ENOTSUP;
+    }
+
+    struct overlay_fb_holder *holder = malloc(sizeof *holder);
+    if (holder == NULL) {
+        drmdev_rm_fb_raw(drmdev, fb_id);
+        return ENOMEM;
+    }
+
+    holder->drmdev = drmdev_ref(drmdev);
+    holder->fb_id = fb_id;
+    holder->sample = gst_sample_ref(sample);
+
+    enum drm_color_encoding color_encoding = kBt601_DrmColorEncoding;
+    enum drm_color_range color_range = kLimited_DrmColorRange;
+    bool has_color_encoding = drm_color_encoding_from_gst_info(info, &color_encoding);
+    bool has_color_range = drm_color_range_from_gst_info(info, &color_range);
+
+    ok = window_present_video_overlay(
+        window,
+        overlay_owner,
+        fb_id,
+        drm_format,
+        false,
+        DRM_FORMAT_MOD_LINEAR,
+        VEC2I(width, height),
+        has_color_encoding,
+        color_encoding,
+        has_color_range,
+        color_range,
+        on_release_overlay_fb,
+        holder
+    );
+    if (ok == 0 && gizlet_perf_enabled()) {
+        uint64_t end_ns = gizlet_perf_now_ns();
+        gizlet_perf_record_video_frame(end_ns >= start_ns ? end_ns - start_ns : 0, true, true);
+    }
+    return ok;
 }

@@ -548,6 +548,11 @@ const FlutterCompositor *compositor_get_flutter_compositor(struct compositor *co
     return &compositor->flutter_compositor;
 }
 
+struct window *compositor_get_main_window(struct compositor *compositor) {
+    ASSERT_NOT_NULL(compositor);
+    return compositor->main_window;
+}
+
 void compositor_set_cursor(
     struct compositor *compositor,
     bool has_enabled,

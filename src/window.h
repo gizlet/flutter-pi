@@ -171,4 +171,35 @@ int window_set_cursor(
 
 struct vec2i window_get_cursor_pos(struct window *window);
 
+struct drmdev *window_get_drmdev(struct window *window);
+
+bool window_supports_video_overlay(struct window *window);
+
+void window_set_video_overlay_owner(struct window *window, void *owner, bool active);
+
+/**
+ * @brief Present a DMA-BUF video framebuffer directly on a DRM plane (bypassing Skia/GLES),
+ * aspect-fitted to the physical display.
+ *
+ * Ownership contract: @p release_cb(@p userdata) is ALWAYS invoked exactly once on every
+ * path (both success, once scanout completes or is superseded, and immediate failure).
+ *
+ * @return 0 on success, non-zero errno-style error code if direct overlay cannot be used.
+ */
+int window_present_video_overlay(
+    struct window *window,
+    void *owner,
+    uint32_t fb_id,
+    uint32_t drm_format,
+    bool has_modifier,
+    uint64_t modifier,
+    struct vec2i src_size,
+    bool has_color_encoding,
+    enum drm_color_encoding color_encoding,
+    bool has_color_range,
+    enum drm_color_range color_range,
+    kms_fb_release_cb_t release_cb,
+    void *userdata
+);
+
 #endif  // _FLUTTERPI_SRC_WINDOW_H

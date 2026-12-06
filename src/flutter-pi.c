@@ -1048,6 +1048,14 @@ struct gl_renderer *flutterpi_get_gl_renderer(struct flutterpi *flutterpi) {
     return flutterpi->gl_renderer;
 }
 
+struct window *flutterpi_get_main_window(struct flutterpi *flutterpi) {
+    ASSERT_NOT_NULL(flutterpi);
+    if (flutterpi->compositor == NULL) {
+        return NULL;
+    }
+    return compositor_get_main_window(flutterpi->compositor);
+}
+
 void flutterpi_set_pointer_kind(struct flutterpi *flutterpi, enum pointer_kind kind) {
     return compositor_set_cursor(flutterpi->compositor, false, false, true, kind, false, VEC2F(0, 0));
 }

@@ -194,6 +194,8 @@ bool flutterpi_has_gl_renderer(struct flutterpi *flutterpi);
 
 struct gl_renderer *flutterpi_get_gl_renderer(struct flutterpi *flutterpi);
 
+struct window *flutterpi_get_main_window(struct flutterpi *flutterpi);
+
 void flutterpi_set_pointer_kind(struct flutterpi *flutterpi, enum pointer_kind kind);
 
 void flutterpi_trace_event_instant(struct flutterpi *flutterpi, const char *name);
