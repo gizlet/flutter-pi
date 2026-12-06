@@ -1,0 +1,50 @@
+name: Codex review
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Open pull request to review.
+        required: false
+        default: ''
+        type: string
+      head_sha:
+        description: Expected pull-request head.
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '')
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request
+          && contains(github.event.comment.body, '/codex-review'))
+    concurrency:
+      group: codex-review-${{ inputs.pull_request_number || github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      checks: write
+      contents: read
+      issues: write
+      pull-requests: write
+    uses: gizlet/.github/.github/workflows/codex-review.yml@latest
+    with:
+      pull_request_number: ${{ inputs.pull_request_number }}
+      head_sha: ${{ inputs.head_sha }}
+      review-instructions: >-
+        gizlet/flutter-pi is a fork of ardera/flutter-pi targeting Gizlet OS
+        Runtime 1 (RK3326 / Panfrost OpenGL ES 3.0 / DRM-KMS / Hantro V4L2).
+        Check three-layer ABI compatibility (standard embedder.h with upstream
+        libflutter_engine.so, no new Runtime 1 system library dependencies,
+        backwards-compatible gizlet/input and video_player Platform Channels),
+        memory/fd lifecycle safety in DRM/GBM/EGL/GStreamer C code, thread
+        safety between raster/platform/GStreamer threads, and minimal clean
+        integration points with upstream flutter-pi files.
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
