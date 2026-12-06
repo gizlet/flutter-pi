@@ -1158,9 +1158,9 @@ format_supported:
     if (gizlet_perf_enabled()) {
         uint64_t upload_end_ns = gizlet_perf_now_ns();
         gizlet_perf_record_video_frame(
+            upload_end_ns >= upload_start_ns ? upload_end_ns - upload_start_ns : 0,
             is_zero_copy,
-            false,
-            upload_end_ns >= upload_start_ns ? upload_end_ns - upload_start_ns : 0
+            false
         );
     }
 
@@ -1352,7 +1352,7 @@ int frame_present_drm_overlay(struct window *window, void *overlay_owner, GstSam
     );
     if (ok == 0 && gizlet_perf_enabled()) {
         uint64_t end_ns = gizlet_perf_now_ns();
-        gizlet_perf_record_video_frame(true, true, end_ns >= start_ns ? end_ns - start_ns : 0);
+        gizlet_perf_record_video_frame(end_ns >= start_ns ? end_ns - start_ns : 0, true, true);
     }
     return ok;
 }

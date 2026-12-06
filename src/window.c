@@ -2172,30 +2172,30 @@ int window_present_video_overlay(
 
     if (fb_id == 0 || src_size.x <= 0 || src_size.y <= 0 || src_size.x > 16384 || src_size.y > 16384) {
         ok = EINVAL;
-        goto fail_unlock;
+        goto fail_restore_unlock;
     }
 
     struct vec2i disp_size = VEC2I((int) window->display_size.x, (int) window->display_size.y);
     struct aa_rect dst_rect = gizlet_compute_aspect_fit_rect(src_size, disp_size);
     if (dst_rect.size.x <= 0.0 || dst_rect.size.y <= 0.0) {
         ok = EINVAL;
-        goto fail_unlock;
+        goto fail_restore_unlock;
     }
 
     builder = drmdev_create_request_builder(window->kms.drmdev, window->kms.crtc->id);
     if (builder == NULL) {
         ok = ENOMEM;
-        goto fail_unlock;
+        goto fail_restore_unlock;
     }
 
     if (window->kms.should_apply_mode) {
         ok = kms_req_builder_set_connector(builder, window->kms.connector->id);
         if (ok != 0) {
-            goto fail_unlock;
+            goto fail_restore_unlock;
         }
         ok = kms_req_builder_set_mode(builder, window->kms.mode);
         if (ok != 0) {
-            goto fail_unlock;
+            goto fail_restore_unlock;
         }
     }
 
@@ -2228,7 +2228,7 @@ int window_present_video_overlay(
         NULL
     );
     if (ok != 0) {
-        goto fail_unlock;
+        goto fail_restore_unlock;
     }
     release_owned = true;
 
@@ -2237,7 +2237,7 @@ int window_present_video_overlay(
     builder = NULL;
     if (req == NULL) {
         ok = ENOMEM;
-        goto fail_unlock;
+        goto fail_restore_unlock;
     }
 
     bool needs_probe = !window->kms.video_overlay_presenting || window->kms.video_overlay_format != drm_format ||

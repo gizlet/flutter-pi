@@ -165,6 +165,7 @@ struct gstplayer {
     bool is_buffering;
     atomic_bool fullscreen_overlay;
     atomic_bool overlay_failed;
+    GstSample *last_overlay_sample;
 };
 
 #define MAX_N_PLANES 4
@@ -785,6 +786,34 @@ static void on_appsink_eos(GstAppSink *appsink, void *userdata) {
     }
 }
 
+static void set_last_overlay_sample(struct gstplayer *player, GstSample *sample) {
+    GstSample *prev;
+
+    lock(player);
+    prev = player->last_overlay_sample;
+    if (sample != NULL && atomic_load(&player->fullscreen_overlay)) {
+        player->last_overlay_sample = gst_sample_ref(sample);
+    } else {
+        player->last_overlay_sample = NULL;
+    }
+    unlock(player);
+
+    if (prev != NULL) {
+        gst_sample_unref(prev);
+    }
+}
+
+static GstSample *take_last_overlay_sample(struct gstplayer *player) {
+    GstSample *sample;
+
+    lock(player);
+    sample = player->last_overlay_sample;
+    player->last_overlay_sample = NULL;
+    unlock(player);
+
+    return sample;
+}
+
 static void present_video_sample(struct gstplayer *player, GstSample *sample) {
     const GstVideoInfo *info = player->has_gst_info ? &player->gst_info : NULL;
 
@@ -793,14 +822,18 @@ static void present_video_sample(struct gstplayer *player, GstSample *sample) {
         if (window != NULL) {
             int ok = frame_present_drm_overlay(window, player, sample, info);
             if (ok == 0) {
+                set_last_overlay_sample(player, sample);
                 return;
             }
             if (ok != ECANCELED && ok != EAGAIN) {
                 atomic_store(&player->overlay_failed, true);
+                set_last_overlay_sample(player, NULL);
+                window_set_video_overlay_owner(window, player, false);
             }
         }
     }
 
+    set_last_overlay_sample(player, NULL);
     struct video_frame *frame = frame_new(player->frame_interface, sample, info);
     if (frame != NULL) {
         texture_push_frame(
@@ -1089,8 +1122,36 @@ fail_unref_pipeline:
     return ok;
 }
 
+static void disable_fullscreen_overlay(struct gstplayer *player, bool publish_last_sample) {
+    struct window *window = flutterpi_get_main_window(player->flutterpi);
+
+    atomic_store(&player->fullscreen_overlay, false);
+
+    if (window != NULL) {
+        window_set_video_overlay_owner(window, player, false);
+    }
+
+    GstSample *last = take_last_overlay_sample(player);
+    if (last != NULL) {
+        if (publish_last_sample && player->frame_interface != NULL && player->texture != NULL) {
+            struct video_frame *frame = frame_new(player->frame_interface, last, NULL);
+            if (frame != NULL) {
+                texture_push_frame(
+                    player->texture,
+                    &(struct texture_frame){
+                        .gl = *frame_get_gl_frame(frame),
+                        .destroy = on_destroy_texture_frame,
+                        .userdata = frame,
+                    }
+                );
+            }
+        }
+        gst_sample_unref(last);
+    }
+}
+
 static void maybe_deinit(struct gstplayer *player) {
-    gstplayer_set_fullscreen_overlay(player, false);
+    disable_fullscreen_overlay(player, false);
 
     if (player->busfd_events != NULL) {
         sd_event_source_unrefp(&player->busfd_events);
@@ -1109,6 +1170,7 @@ static void maybe_deinit(struct gstplayer *player) {
         gst_object_unref(GST_OBJECT(player->pipeline));
         player->pipeline = NULL;
     }
+    set_last_overlay_sample(player, NULL);
     player->is_buffering = false;
 }
 
@@ -1206,6 +1268,7 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     player->is_buffering = false;
     atomic_init(&player->fullscreen_overlay, false);
     atomic_init(&player->overlay_failed, false);
+    player->last_overlay_sample = NULL;
     return player;
 
     //fail_deinit_error_notifier:
@@ -1437,10 +1500,7 @@ bool gstplayer_set_fullscreen_overlay(struct gstplayer *player, bool enabled) {
 
     struct window *window = flutterpi_get_main_window(player->flutterpi);
     if (!enabled) {
-        atomic_store(&player->fullscreen_overlay, false);
-        if (window != NULL) {
-            window_set_video_overlay_owner(window, player, false);
-        }
+        disable_fullscreen_overlay(player, true);
         return false;
     }
 
