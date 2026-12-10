@@ -2211,6 +2211,13 @@ int window_present_video_overlay(
         goto fail_unlock;
     }
 
+    if (drmdev_is_master_dropped(window->kms.drmdev)) {
+        // In the background. Not a reason to give up on the overlay: the player presents its
+        // retained frame again when the display comes back.
+        ok = EAGAIN;
+        goto fail_unlock;
+    }
+
     if (fb_id == 0 || src_size.x <= 0 || src_size.y <= 0 || src_size.x > 16384 || src_size.y > 16384) {
         ok = EINVAL;
         goto fail_restore_unlock;
@@ -2293,6 +2300,10 @@ int window_present_video_overlay(
                        (has_color_range && window->kms.video_overlay_color_range != color_range);
     if (needs_probe) {
         int test_ok = kms_req_test(req);
+        if (test_ok == EBUSY && drmdev_is_master_dropped(window->kms.drmdev)) {
+            // Went to the background just now; see above.
+            test_ok = EAGAIN;
+        }
         if (test_ok != 0) {
             LOG_DEBUG(
                 "DRM video overlay probe rejected fourcc 0x%08" PRIx32 " (%dx%d -> %dx%d): %s\n",
