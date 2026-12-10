@@ -106,7 +106,7 @@ static void poll_and_send(struct gizlet_input_plugin *plugin) {
 
     gizlet_input_state state;
     memset(&state, 0, sizeof(state));
-    gizlet_input_read(plugin->input, monotonic_seconds(), 0, &state);
+    gizlet_input_read(plugin->input, monotonic_seconds(), &state);
 
     if (plugin->has_sent && (state.presses & 0xffffu) == 0 && !state_changed(&plugin->last_state, &state)) {
         return;
