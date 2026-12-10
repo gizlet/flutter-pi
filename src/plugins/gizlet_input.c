@@ -13,6 +13,7 @@
 
 #include "flutter-pi.h"
 #include "gizlet_device_input.h"
+#include "plugins/gizlet_input.h"
 #include "platformchannel.h"
 #include "pluginregistry.h"
 #include "util/logging.h"
@@ -25,6 +26,9 @@ struct gizlet_input_plugin {
     int timer_fd;
     sd_event_source *timer_source;
     bool listening;
+    /// In the background: Dart asked to listen, reading starts again on resume.
+    bool suspended;
+    bool listen_on_resume;
     bool has_sent;
     gizlet_input_state last_state;
 };
@@ -208,6 +212,9 @@ static int on_receive(char *channel, struct platch_obj *object, FlutterPlatformM
 
     if (plugin == NULL || object->codec != kStandardMethodCall || object->method == NULL) {
         ok = platch_respond_not_implemented(responsehandle);
+    } else if (strcmp(object->method, "listen") == 0 && plugin->suspended) {
+        plugin->listen_on_resume = true;
+        ok = platch_respond_success_std(responsehandle, NULL);
     } else if (strcmp(object->method, "listen") == 0) {
         ok = start_listening(plugin);
         if (ok != 0) {
@@ -222,6 +229,7 @@ static int on_receive(char *channel, struct platch_obj *object, FlutterPlatformM
             }
         }
     } else if (strcmp(object->method, "cancel") == 0) {
+        plugin->listen_on_resume = false;
         stop_listening(plugin);
         ok = platch_respond_success_std(responsehandle, NULL);
     } else {
@@ -232,6 +240,26 @@ static int on_receive(char *channel, struct platch_obj *object, FlutterPlatformM
         LOG_ERROR("Could not respond on gizlet/input: %s\n", strerror(ok));
     }
     return 0;
+}
+
+void gizlet_input_set_suspended(bool suspended) {
+    struct gizlet_input_plugin *plugin = g_gizlet_input;
+
+    if (plugin == NULL || plugin->suspended == suspended) {
+        return;
+    }
+
+    plugin->suspended = suspended;
+    if (suspended) {
+        plugin->listen_on_resume = plugin->listening;
+        stop_listening(plugin);
+    } else if (plugin->listen_on_resume) {
+        plugin->listen_on_resume = false;
+        int ok = start_listening(plugin);
+        if (ok != 0) {
+            LOG_ERROR("Could not restart gizlet/input listener: %s\n", strerror(ok));
+        }
+    }
 }
 
 static enum plugin_init_result gizlet_input_init(struct flutterpi *flutterpi, void **userdata_out) {

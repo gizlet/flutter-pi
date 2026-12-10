@@ -1572,6 +1572,35 @@ static int kms_window_push_composition(struct window *window, struct fl_layer_co
     return ok;
 }
 
+int window_present_after_resume(struct window *window) {
+    int ok = 0;
+
+    ASSERT_NOT_NULL(window);
+
+    if (window->push_composition != kms_window_push_composition) {
+        return 0;
+    }
+
+    window_lock(window);
+
+    // Whoever had the display meanwhile may have used the overlay plane. Show Flutter's last frame
+    // now; the video player puts its overlay back with its next frame.
+    window->kms.video_overlay_presenting = false;
+    window->kms.video_overlay_format = 0;
+    window->kms.video_overlay_src_size = VEC2I(0, 0);
+    window->kms.video_overlay_has_color_encoding = false;
+    window->kms.video_overlay_has_color_range = false;
+
+    if (window->composition != NULL) {
+        struct fl_layer_composition *composition = fl_layer_composition_ref(window->composition);
+        ok = kms_window_push_composition_locked(window, composition);
+        fl_layer_composition_unref(composition);
+    }
+
+    window_unlock(window);
+    return ok;
+}
+
 static bool count_modifiers_for_pixel_format(
     UNUSED struct drm_plane *plane,
     UNUSED int index,
@@ -2182,6 +2211,13 @@ int window_present_video_overlay(
         goto fail_unlock;
     }
 
+    if (drmdev_is_master_dropped(window->kms.drmdev)) {
+        // In the background. Not a reason to give up on the overlay: the player presents its
+        // retained frame again when the display comes back.
+        ok = EAGAIN;
+        goto fail_unlock;
+    }
+
     if (fb_id == 0 || src_size.x <= 0 || src_size.y <= 0 || src_size.x > 16384 || src_size.y > 16384) {
         ok = EINVAL;
         goto fail_restore_unlock;
@@ -2264,6 +2300,10 @@ int window_present_video_overlay(
                        (has_color_range && window->kms.video_overlay_color_range != color_range);
     if (needs_probe) {
         int test_ok = kms_req_test(req);
+        if (test_ok == EBUSY && drmdev_is_master_dropped(window->kms.drmdev)) {
+            // Went to the background just now; see above.
+            test_ok = EAGAIN;
+        }
         if (test_ok != 0) {
             LOG_DEBUG(
                 "DRM video overlay probe rejected fourcc 0x%08" PRIx32 " (%dx%d -> %dx%d): %s\n",

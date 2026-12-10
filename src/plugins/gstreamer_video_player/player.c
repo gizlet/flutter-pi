@@ -16,6 +16,7 @@
 #include <sys/eventfd.h>
 
 #include "flutter-pi.h"
+#include "gizlet_audio.h"
 #include "gizlet_perf.h"
 #include "notifier_listener.h"
 #include "platformchannel.h"
@@ -76,6 +77,19 @@ struct gstplayer {
 
     struct flutterpi *flutterpi;
     void *userdata;
+
+    /// The pipeline's entry in the Gizlet audio registry (music volume, output changes).
+    struct gizlet_audio_player *audio;
+
+    /// The volume the app asked for (0..1).
+    double volume;
+
+    /// Listens for the display coming back from Gizlet background mode.
+    struct listener *display_resumed_listener;
+
+    /// Serializes presenting frames between the streaming thread and the resume replay, so the
+    /// replay can't overwrite a newer frame with the one it retained.
+    pthread_mutex_t present_lock;
 
     char *video_uri;
     char *pipeline_description;
@@ -567,6 +581,11 @@ static void on_bus_message(struct gstplayer *player, GstMessage *msg) {
 
         case GST_MESSAGE_ASYNC_DONE: break;
 
+        case GST_MESSAGE_CLOCK_LOST:
+            // Reopening the audio output (Gizlet `output`) can take the pipeline's clock with it.
+            gizlet_audio_player_on_bus_message(player->audio, msg);
+            break;
+
         case GST_MESSAGE_LATENCY:
             LOG_DEBUG("gstreamer: redistributing latency\n");
             DEBUG_TRACE_BEGIN(player, "gst_bin_recalculate_latency");
@@ -827,8 +846,12 @@ static void mark_last_sample_overlay_state(struct gstplayer *player, GstSample *
     unlock(player);
 }
 
-static void present_video_sample(struct gstplayer *player, GstSample *sample) {
-    const GstVideoInfo *info = player->has_gst_info ? &player->gst_info : NULL;
+static void present_video_sample_with_info(struct gstplayer *player, GstSample *sample, const GstVideoInfo *info) {
+    if (flutterpi_is_display_suspended(player->flutterpi)) {
+        // In the background nothing is shown: skip the upload (and the redraw it would trigger).
+        set_last_sample(player, sample, false);
+        return;
+    }
 
     if (atomic_load(&player->fullscreen_overlay) && !atomic_load(&player->overlay_failed)) {
         struct window *window = flutterpi_get_main_window(player->flutterpi);
@@ -857,6 +880,34 @@ static void present_video_sample(struct gstplayer *player, GstSample *sample) {
             }
         );
     }
+}
+
+static void present_video_sample(struct gstplayer *player, GstSample *sample) {
+    pthread_mutex_lock(&player->present_lock);
+    present_video_sample_with_info(player, sample, player->has_gst_info ? &player->gst_info : NULL);
+    pthread_mutex_unlock(&player->present_lock);
+}
+
+static enum listener_return on_display_resumed(void *arg, void *userdata) {
+    struct gstplayer *player = userdata;
+    (void) arg;
+
+    // Frames that arrived in the background were kept but not shown. A paused or finished
+    // video gets no next frame, so show the newest one now (as overlay or texture). Holding
+    // present_lock, the retained frame is the newest: a frame arriving now waits and comes after.
+    pthread_mutex_lock(&player->present_lock);
+    GstSample *last = get_last_sample(player, NULL);
+    if (last != NULL) {
+        // This runs on the platform thread; take the layout from the sample itself, since the
+        // streaming thread may be replacing player->gst_info for new caps right now.
+        GstVideoInfo info;
+        GstCaps *caps = gst_sample_get_caps(last);
+        bool has_info = caps != NULL && gst_video_info_from_caps(&info, caps);
+        present_video_sample_with_info(player, last, has_info ? &info : NULL);
+        gst_sample_unref(last);
+    }
+    pthread_mutex_unlock(&player->present_lock);
+    return kNoAction;
 }
 
 static GstFlowReturn on_appsink_new_preroll(GstAppSink *appsink, void *userdata) {
@@ -1064,6 +1115,10 @@ static int init(struct gstplayer *player, bool force_sw_decoders) {
         }
     }
 
+    // Register before the pipeline leaves NULL, so the music volume can be put in front of its audio sinks.
+    player->audio = gizlet_audio_player_new(pipeline);
+    gizlet_audio_player_set_volume(player->audio, player->volume);
+
     gst_base_sink_set_max_lateness(GST_BASE_SINK(sink), 20 * GST_MSECOND);
     gst_base_sink_set_qos_enabled(GST_BASE_SINK(sink), TRUE);
     gst_base_sink_set_sync(GST_BASE_SINK(sink), TRUE);
@@ -1178,6 +1233,10 @@ static void maybe_deinit(struct gstplayer *player) {
         gst_object_unref(GST_OBJECT(player->bus));
         player->bus = NULL;
     }
+    if (player->audio != NULL) {
+        gizlet_audio_player_destroy(player->audio);
+        player->audio = NULL;
+    }
     if (player->pipeline != NULL) {
         gst_element_set_state(GST_ELEMENT(player->pipeline), GST_STATE_READY);
         gst_element_set_state(GST_ELEMENT(player->pipeline), GST_STATE_NULL);
@@ -1238,6 +1297,12 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     if (ok != 0)
         goto fail_free_gst_headers;
 
+    ok = pthread_mutex_init(&player->present_lock, NULL);
+    if (ok != 0) {
+        pthread_mutex_destroy(&player->lock);
+        goto fail_free_gst_headers;
+    }
+
     ok = value_notifier_init(&player->video_info_notifier, NULL, free /* free(NULL) is a no-op, I checked */);
     if (ok != 0)
         goto fail_destroy_mutex;
@@ -1252,6 +1317,8 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
 
     player->flutterpi = flutterpi;
     player->userdata = userdata;
+    player->audio = NULL;
+    player->volume = 1.0;
     player->video_uri = uri_owned;
     player->pipeline_description = pipeline_descr_owned;
     player->headers = gst_headers;
@@ -1284,6 +1351,8 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     atomic_init(&player->overlay_failed, false);
     player->last_sample = NULL;
     player->last_sample_was_overlay = false;
+    player->display_resumed_listener =
+        notifier_listen(flutterpi_get_display_resumed_notifier(flutterpi), on_display_resumed, NULL, player);
     return player;
 
     //fail_deinit_error_notifier:
@@ -1296,6 +1365,7 @@ fail_deinit_video_info_notifier:
     notifier_deinit(&player->video_info_notifier);
 
 fail_destroy_mutex:
+    pthread_mutex_destroy(&player->present_lock);
     pthread_mutex_destroy(&player->lock);
 
 fail_free_gst_headers:
@@ -1352,10 +1422,15 @@ struct gstplayer *gstplayer_new_from_pipeline(struct flutterpi *flutterpi, const
 
 void gstplayer_destroy(struct gstplayer *player) {
     LOG_DEBUG("gstplayer_destroy(%p)\n", player);
+    if (player->display_resumed_listener != NULL) {
+        notifier_unlisten(flutterpi_get_display_resumed_notifier(player->flutterpi), player->display_resumed_listener);
+        player->display_resumed_listener = NULL;
+    }
     notifier_deinit(&player->video_info_notifier);
     notifier_deinit(&player->buffering_state_notifier);
     notifier_deinit(&player->error_notifier);
     maybe_deinit(player);
+    pthread_mutex_destroy(&player->present_lock);
     pthread_mutex_destroy(&player->lock);
     if (player->headers != NULL) {
         gst_structure_free(player->headers);
@@ -1414,10 +1489,10 @@ int gstplayer_set_looping(struct gstplayer *player, bool looping) {
 }
 
 int gstplayer_set_volume(struct gstplayer *player, double volume) {
-    (void) player;
-    (void) volume;
     LOG_DEBUG("gstplayer_set_volume(%f)\n", volume);
-    /// TODO: Implement
+    player->volume = volume;
+    // Applies volume x the system's music volume to the pipeline's audio sinks.
+    gizlet_audio_player_set_volume(player->audio, volume);
     return 0;
 }
 

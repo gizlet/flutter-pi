@@ -10,7 +10,8 @@ sudo apt-get install -yq --no-install-recommends \
   build-essential ca-certificates cmake curl ninja-build pkg-config \
   libdrm-dev libgbm-dev libsystemd-dev libinput-dev libxkbcommon-dev \
   libudev-dev libegl-dev libgles-dev \
-  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-base
 
 git submodule update --init --depth 1 third_party/Unity
 
@@ -39,3 +40,5 @@ if grep -q 'not found' "$build_dir/ldd.txt"; then exit 1; fi
 strings "$build_dir/flutter-pi" > "$build_dir/strings.txt"
 grep -Fxq 'flutter-pi/gstreamerVideoPlayer' "$build_dir/strings.txt"
 grep -Fxq 'xyz.luan/audioplayers' "$build_dir/strings.txt"
+grep -Fxq 'gizlet/media' "$build_dir/strings.txt"
+grep -Fxq 'gizlet/media/events' "$build_dir/strings.txt"

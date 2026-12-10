@@ -134,6 +134,10 @@ struct drmdev {
     int master_fd;
     void *master_fd_metadata;
 
+    /// True between drmdev_drop_master() and drmdev_set_master(): another process owns the
+    /// display, so nothing may touch KMS.
+    bool master_dropped;
+
     pthread_mutex_t prime_import_mutex;
     int prime_import_fd;
     bool prime_import_attempted;
@@ -146,6 +150,11 @@ struct drmdev {
 
 static bool is_drm_master(int fd) {
     return drmAuthMagic(fd, 0) != -EACCES;
+}
+
+/// True if this process may change KMS state right now.
+static bool drmdev_owns_display_locked(struct drmdev *drmdev) {
+    return drmdev->master_fd >= 0 && !drmdev->master_dropped && is_drm_master(drmdev->master_fd);
 }
 
 static struct drm_mode_blob *drm_mode_blob_new(int drm_fd, const drmModeModeInfo *mode) {
@@ -1234,6 +1243,7 @@ struct drmdev *drmdev_new_from_interface_fd(int fd, void *fd_metadata, const str
     memset(drmdev->per_crtc_state, 0, sizeof(drmdev->per_crtc_state));
     drmdev->master_fd = master_fd;
     drmdev->master_fd_metadata = fd_metadata;
+    drmdev->master_dropped = false;
     pthread_mutex_init(&drmdev->prime_import_mutex, get_default_mutex_attrs());
     drmdev->prime_import_fd = -1;
     drmdev->prime_import_attempted = false;
@@ -2194,18 +2204,7 @@ static bool drmdev_has_pending_flip_locked(struct drmdev *drmdev) {
     return false;
 }
 
-void drmdev_suspend(struct drmdev *drmdev) {
-    ASSERT_NOT_NULL(drmdev);
-
-    drmdev_lock(drmdev);
-
-    if (drmdev->master_fd < 0) {
-        LOG_ERROR("drmdev_suspend was called, but drmdev is already suspended\n");
-        drmdev_unlock(drmdev);
-        return;
-    }
-
-    // Drop any queued frames first so page-flip completion will not submit new commits while suspending.
+static void drmdev_drop_queued_frames_locked(struct drmdev *drmdev) {
     for (size_t i = 0; i < ARRAY_SIZE(drmdev->per_crtc_state); i++) {
         if (drmdev->per_crtc_state[i].queued != NULL) {
             void_callback_t destroy_cb = drmdev->per_crtc_state[i].queued_destroy_cb;
@@ -2223,8 +2222,10 @@ void drmdev_suspend(struct drmdev *drmdev) {
             kms_req_unref(queued);
         }
     }
+}
 
-    // Drain any in-flight page flip before closing master_fd.
+/// Waits up to about 500 ms for in-flight page flips to complete and handles their events.
+static void drmdev_drain_flips_locked(struct drmdev *drmdev) {
     for (int attempts = 0; attempts < 10 && drmdev_has_pending_flip_locked(drmdev); attempts++) {
         struct pollfd pfd = { .fd = drmdev->master_fd, .events = POLLIN };
         int pr = poll(&pfd, 1, 50);
@@ -2238,6 +2239,24 @@ void drmdev_suspend(struct drmdev *drmdev) {
             break;
         }
     }
+}
+
+void drmdev_suspend(struct drmdev *drmdev) {
+    ASSERT_NOT_NULL(drmdev);
+
+    drmdev_lock(drmdev);
+
+    if (drmdev->master_fd < 0) {
+        LOG_ERROR("drmdev_suspend was called, but drmdev is already suspended\n");
+        drmdev_unlock(drmdev);
+        return;
+    }
+
+    // Drop any queued frames first so page-flip completion will not submit new commits while suspending.
+    drmdev_drop_queued_frames_locked(drmdev);
+
+    // Drain any in-flight page flip before closing master_fd.
+    drmdev_drain_flips_locked(drmdev);
 
     // Close master_fd before retiring any uncompleted page-flip event references so
     // the kernel cannot deliver those events after we release their userdata refs.
@@ -2324,7 +2343,120 @@ fail_unlock:
     return ok;
 }
 
+int drmdev_drop_master(struct drmdev *drmdev) {
+    int ok;
+
+    ASSERT_NOT_NULL(drmdev);
+
+    drmdev_lock(drmdev);
+
+    if (drmdev->master_dropped) {
+        drmdev_unlock(drmdev);
+        return 0;
+    }
+
+    if (drmdev->master_fd < 0) {
+        // Suspended (libseat session switch): we don't hold master anyway.
+        drmdev->master_dropped = true;
+        drmdev_unlock(drmdev);
+        return 0;
+    }
+
+    // Nothing new may be committed from here on; finish what is in flight so its
+    // page-flip events don't arrive after another process took over the display.
+    drmdev->master_dropped = true;
+    drmdev_drop_queued_frames_locked(drmdev);
+    drmdev_drain_flips_locked(drmdev);
+
+    ok = drmDropMaster(drmdev->master_fd);
+    if (ok < 0) {
+        ok = errno;
+        if (!is_drm_master(drmdev->master_fd)) {
+            // We weren't master in the first place, so there is nothing to give up.
+            ok = 0;
+        } else {
+            LOG_ERROR("Couldn't drop DRM master. drmDropMaster: %s\n", strerror(ok));
+            drmdev->master_dropped = false;
+        }
+    }
+
+    drmdev_unlock(drmdev);
+    return ok;
+}
+
+/// Forgets what we think is on screen: whoever was master meanwhile may have changed the mode and planes.
+static void drmdev_invalidate_committed_state_locked(struct drmdev *drmdev) {
+    for (size_t i = 0; i < drmdev->n_crtcs; i++) {
+        // The next commit uploads the mode again and allows a modeset.
+        drmdev->crtcs[i].committed_state.has_mode = false;
+    }
+
+    for (size_t i = 0; i < drmdev->n_planes; i++) {
+        struct drm_plane *plane = drmdev->planes + i;
+        drmModePlane *kernel_plane = drmModeGetPlane(drmdev->master_fd, plane->id);
+        if (kernel_plane != NULL) {
+            // A plane someone else left on our CRTC gets disabled by our next commit.
+            plane->committed_state.crtc_id = kernel_plane->crtc_id;
+            plane->committed_state.fb_id = kernel_plane->fb_id;
+            drmModeFreePlane(kernel_plane);
+        } else {
+            plane->committed_state.crtc_id = 0;
+            plane->committed_state.fb_id = 0;
+        }
+        plane->committed_state.has_format = false;
+    }
+}
+
+int drmdev_set_master(struct drmdev *drmdev) {
+    int ok;
+
+    ASSERT_NOT_NULL(drmdev);
+
+    drmdev_lock(drmdev);
+
+    if (!drmdev->master_dropped) {
+        drmdev_unlock(drmdev);
+        return 0;
+    }
+
+    if (drmdev->master_fd < 0) {
+        drmdev->master_dropped = false;
+        drmdev_unlock(drmdev);
+        return 0;
+    }
+
+    ok = drmSetMaster(drmdev->master_fd);
+    if (ok < 0) {
+        ok = errno;
+        LOG_ERROR("Couldn't take DRM master back. drmSetMaster: %s\n", strerror(ok));
+        drmdev_unlock(drmdev);
+        return ok;
+    }
+
+    drmdev_invalidate_committed_state_locked(drmdev);
+    drmdev->master_dropped = false;
+
+    drmdev_unlock(drmdev);
+    return 0;
+}
+
+bool drmdev_is_master_dropped(struct drmdev *drmdev) {
+    bool dropped;
+
+    ASSERT_NOT_NULL(drmdev);
+
+    drmdev_lock(drmdev);
+    dropped = drmdev->master_dropped;
+    drmdev_unlock(drmdev);
+
+    return dropped;
+}
+
 int drmdev_move_cursor(struct drmdev *drmdev, uint32_t crtc_id, struct vec2i pos) {
+    if (drmdev->master_dropped) {
+        return 0;
+    }
+
     int ok = drmModeMoveCursor(drmdev->master_fd, crtc_id, pos.x, pos.y);
     if (ok < 0) {
         LOG_ERROR("Couldn't move mouse cursor. drmModeMoveCursor: %s\n", strerror(-ok));
@@ -3264,6 +3396,11 @@ kms_req_commit_locked(struct kms_req *req, bool blocking, kms_scanout_cb_t scano
     ASSERT_NOT_NULL(req);
     builder = (struct kms_req_builder *) req;
 
+    if (builder->drmdev->master_dropped) {
+        // In the background: another process owns the display.
+        return EBUSY;
+    }
+
     if (builder->drmdev->master_fd < 0) {
         LOG_ERROR("Commit requested, but drmdev doesn't have a DRM master fd right now.\n");
         return EBUSY;
@@ -3624,6 +3761,15 @@ int kms_req_present(struct kms_req *req, kms_scanout_cb_t scanout_cb, void *user
 
     drmdev_lock(drmdev);
 
+    if (drmdev->master_dropped) {
+        // In the background the frame is dropped, as if a newer one had replaced it.
+        drmdev_unlock(drmdev);
+        if (destroy_cb != NULL) {
+            destroy_cb(userdata);
+        }
+        return 0;
+    }
+
     if (drmdev->master_fd < 0 || !is_drm_master(drmdev->master_fd)) {
         drmdev_unlock(drmdev);
         return EBUSY;
@@ -3673,7 +3819,7 @@ int kms_req_test(struct kms_req *req) {
 
     drmdev_lock(builder->drmdev);
 
-    if (builder->drmdev->master_fd < 0 || !is_drm_master(builder->drmdev->master_fd)) {
+    if (!drmdev_owns_display_locked(builder->drmdev)) {
         ok = EBUSY;
         goto out_unlock;
     }

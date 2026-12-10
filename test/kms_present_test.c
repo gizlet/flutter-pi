@@ -49,6 +49,13 @@ struct mock_drm_state {
     void *pending_event_userdata;
     unsigned int pending_crtc_id;
     bool poll_ready;
+
+    int drop_master_calls;
+    int set_master_calls;
+    int drop_master_error;
+    int set_master_error;
+    uint32_t kernel_plane_crtc_id;
+    uint32_t kernel_plane_fb_id;
 };
 
 static struct mock_drm_state g_mock;
@@ -211,6 +218,43 @@ static int mock_ioctl(int fd, unsigned long request, void *arg) {
     return 0;
 }
 
+static int mock_drmDropMaster(int fd) {
+    (void) fd;
+    g_mock.drop_master_calls++;
+    if (g_mock.drop_master_error != 0) {
+        errno = g_mock.drop_master_error;
+        return -1;
+    }
+    return 0;
+}
+
+static int mock_drmSetMaster(int fd) {
+    (void) fd;
+    g_mock.set_master_calls++;
+    if (g_mock.set_master_error != 0) {
+        errno = g_mock.set_master_error;
+        return -1;
+    }
+    return 0;
+}
+
+static drmModePlanePtr mock_drmModeGetPlane(int fd, uint32_t plane_id) {
+    (void) fd;
+    drmModePlanePtr plane = calloc(1, sizeof *plane);
+    plane->plane_id = plane_id;
+    plane->crtc_id = g_mock.kernel_plane_crtc_id;
+    plane->fb_id = g_mock.kernel_plane_fb_id;
+    return plane;
+}
+
+static void mock_drmModeFreePlane(drmModePlanePtr plane) {
+    free(plane);
+}
+
+#define drmDropMaster mock_drmDropMaster
+#define drmSetMaster mock_drmSetMaster
+#define drmModeGetPlane mock_drmModeGetPlane
+#define drmModeFreePlane mock_drmModeFreePlane
 #define drmAuthMagic mock_drmAuthMagic
 #define drmModeAtomicAlloc mock_drmModeAtomicAlloc
 #define drmModeAtomicDuplicate mock_drmModeAtomicDuplicate
@@ -228,6 +272,10 @@ static int mock_ioctl(int fd, unsigned long request, void *arg) {
 
 #include "../src/modesetting.c"
 
+#undef drmDropMaster
+#undef drmSetMaster
+#undef drmModeGetPlane
+#undef drmModeFreePlane
 #undef drmAuthMagic
 #undef drmModeAtomicAlloc
 #undef drmModeAtomicDuplicate
@@ -781,6 +829,87 @@ static void test_color_encoding_and_range_properties(void) {
     destroy_fake_drmdev(dev);
 }
 
+static void test_drop_master_keeps_kms_untouched_until_set_master(void) {
+    struct drmdev *dev = create_fake_drmdev();
+    struct fb_counter f0 = { 0 }, f1 = { 0 }, f2 = { 0 };
+
+    // First frame does the modeset and leaves a page flip in flight.
+    struct kms_req *req0 = build_frame_req(dev, 1, true, &f0);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_present(req0, on_scanout_cb, &f0, on_destroy_cb));
+    kms_req_unref(req0);
+    TEST_ASSERT_EQUAL_INT(1, g_mock.commit_calls);
+    TEST_ASSERT_TRUE(dev->crtcs[0].committed_state.has_mode);
+
+    // Going to the background drains the flip, then gives up master.
+    TEST_ASSERT_EQUAL_INT(0, drmdev_drop_master(dev));
+    TEST_ASSERT_EQUAL_INT(1, g_mock.drop_master_calls);
+    TEST_ASSERT_TRUE(drmdev_is_master_dropped(dev));
+    TEST_ASSERT_FALSE(dev->per_crtc_state[0].flip_pending);
+    TEST_ASSERT_EQUAL_INT(1, f0.scanned_out);
+
+    // Dropping again is a no-op.
+    TEST_ASSERT_EQUAL_INT(0, drmdev_drop_master(dev));
+    TEST_ASSERT_EQUAL_INT(1, g_mock.drop_master_calls);
+
+    // While dropped, frames are dropped without any KMS call and their buffers are released.
+    struct kms_req *req1 = build_frame_req(dev, 2, true, &f1);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_present(req1, on_scanout_cb, &f1, on_destroy_cb));
+    TEST_ASSERT_EQUAL_INT(1, f1.destroyed);
+    TEST_ASSERT_EQUAL_INT(EBUSY, kms_req_test(req1));
+    TEST_ASSERT_EQUAL_INT(EBUSY, kms_req_commit_blocking(req1, NULL));
+    kms_req_unref(req1);
+    TEST_ASSERT_EQUAL_INT(1, f1.released);
+    TEST_ASSERT_EQUAL_INT(0, drmdev_move_cursor(dev, 20, VEC2I(1, 1)));
+    TEST_ASSERT_EQUAL_INT(1, g_mock.commit_calls);
+    TEST_ASSERT_EQUAL_INT(0, g_mock.test_calls);
+    TEST_ASSERT_EQUAL_INT(1, g_mock.blob_creates);
+
+    // Someone else left its framebuffer on our primary plane meanwhile.
+    g_mock.kernel_plane_crtc_id = 20;
+    g_mock.kernel_plane_fb_id = 77;
+
+    TEST_ASSERT_EQUAL_INT(0, drmdev_set_master(dev));
+    TEST_ASSERT_EQUAL_INT(1, g_mock.set_master_calls);
+    TEST_ASSERT_FALSE(drmdev_is_master_dropped(dev));
+    TEST_ASSERT_FALSE(dev->crtcs[0].committed_state.has_mode);
+    TEST_ASSERT_EQUAL_UINT32(77, dev->planes[0].committed_state.fb_id);
+
+    // The next frame is a full, synchronous modeset again.
+    struct kms_req *req2 = build_frame_req(dev, 3, true, &f2);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_present(req2, on_scanout_cb, &f2, on_destroy_cb));
+    kms_req_unref(req2);
+    TEST_ASSERT_EQUAL_INT(2, g_mock.commit_calls);
+    TEST_ASSERT_EQUAL_INT(2, g_mock.blob_creates);
+    TEST_ASSERT_TRUE((g_mock.last_commit_flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
+    TEST_ASSERT_TRUE((g_mock.last_commit_flags & DRM_MODE_ATOMIC_NONBLOCK) == 0);
+    TEST_ASSERT_TRUE(dev->crtcs[0].committed_state.has_mode);
+
+    drmdev_drop_master(dev);
+    destroy_fake_drmdev(dev);
+}
+
+static void test_failed_drop_master_keeps_the_display(void) {
+    struct drmdev *dev = create_fake_drmdev();
+    struct fb_counter f0 = { 0 };
+
+    g_mock.drop_master_error = EPERM;
+    TEST_ASSERT_EQUAL_INT(EPERM, drmdev_drop_master(dev));
+    TEST_ASSERT_FALSE(drmdev_is_master_dropped(dev));
+
+    struct kms_req *req0 = build_frame_req(dev, 1, true, &f0);
+    TEST_ASSERT_EQUAL_INT(0, kms_req_present(req0, on_scanout_cb, &f0, on_destroy_cb));
+    kms_req_unref(req0);
+    TEST_ASSERT_EQUAL_INT(1, g_mock.commit_calls);
+
+    // set_master without a drop is a no-op.
+    TEST_ASSERT_EQUAL_INT(0, drmdev_set_master(dev));
+    TEST_ASSERT_EQUAL_INT(0, g_mock.set_master_calls);
+
+    g_mock.drop_master_error = 0;
+    drmdev_drop_master(dev);
+    destroy_fake_drmdev(dev);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_modeset_runs_synchronously_then_nonblocking);
@@ -791,5 +920,7 @@ int main(void) {
     RUN_TEST(test_dmabuf_fourcc_fb_and_dedup_gem_close);
     RUN_TEST(test_raw_drm_format_overlay_plane_allocation);
     RUN_TEST(test_color_encoding_and_range_properties);
+    RUN_TEST(test_drop_master_keeps_kms_untouched_until_set_master);
+    RUN_TEST(test_failed_drop_master_keeps_the_display);
     return UNITY_END();
 }
