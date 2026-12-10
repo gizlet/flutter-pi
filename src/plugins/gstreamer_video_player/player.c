@@ -87,6 +87,10 @@ struct gstplayer {
     /// Listens for the display coming back from Gizlet background mode.
     struct listener *display_resumed_listener;
 
+    /// Serializes presenting frames between the streaming thread and the resume replay, so the
+    /// replay can't overwrite a newer frame with the one it retained.
+    pthread_mutex_t present_lock;
+
     char *video_uri;
     char *pipeline_description;
 
@@ -879,7 +883,9 @@ static void present_video_sample_with_info(struct gstplayer *player, GstSample *
 }
 
 static void present_video_sample(struct gstplayer *player, GstSample *sample) {
+    pthread_mutex_lock(&player->present_lock);
     present_video_sample_with_info(player, sample, player->has_gst_info ? &player->gst_info : NULL);
+    pthread_mutex_unlock(&player->present_lock);
 }
 
 static enum listener_return on_display_resumed(void *arg, void *userdata) {
@@ -887,7 +893,9 @@ static enum listener_return on_display_resumed(void *arg, void *userdata) {
     (void) arg;
 
     // Frames that arrived in the background were kept but not shown. A paused or finished
-    // video gets no next frame, so show the newest one now (as overlay or texture).
+    // video gets no next frame, so show the newest one now (as overlay or texture). Holding
+    // present_lock, the retained frame is the newest: a frame arriving now waits and comes after.
+    pthread_mutex_lock(&player->present_lock);
     GstSample *last = get_last_sample(player, NULL);
     if (last != NULL) {
         // This runs on the platform thread; take the layout from the sample itself, since the
@@ -898,6 +906,7 @@ static enum listener_return on_display_resumed(void *arg, void *userdata) {
         present_video_sample_with_info(player, last, has_info ? &info : NULL);
         gst_sample_unref(last);
     }
+    pthread_mutex_unlock(&player->present_lock);
     return kNoAction;
 }
 
@@ -1288,6 +1297,12 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     if (ok != 0)
         goto fail_free_gst_headers;
 
+    ok = pthread_mutex_init(&player->present_lock, NULL);
+    if (ok != 0) {
+        pthread_mutex_destroy(&player->lock);
+        goto fail_free_gst_headers;
+    }
+
     ok = value_notifier_init(&player->video_info_notifier, NULL, free /* free(NULL) is a no-op, I checked */);
     if (ok != 0)
         goto fail_destroy_mutex;
@@ -1350,6 +1365,7 @@ fail_deinit_video_info_notifier:
     notifier_deinit(&player->video_info_notifier);
 
 fail_destroy_mutex:
+    pthread_mutex_destroy(&player->present_lock);
     pthread_mutex_destroy(&player->lock);
 
 fail_free_gst_headers:
@@ -1414,6 +1430,7 @@ void gstplayer_destroy(struct gstplayer *player) {
     notifier_deinit(&player->buffering_state_notifier);
     notifier_deinit(&player->error_notifier);
     maybe_deinit(player);
+    pthread_mutex_destroy(&player->present_lock);
     pthread_mutex_destroy(&player->lock);
     if (player->headers != NULL) {
         gst_structure_free(player->headers);
