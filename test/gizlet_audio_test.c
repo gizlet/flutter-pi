@@ -28,6 +28,8 @@ static gint g_opens, g_closes, g_writes;
 typedef struct {
     GstAudioSink parent;
     gint bytes_per_second;
+    /// Like autoaudiosink, which makes a new child (and clock) whenever it is opened.
+    GstClock *clock;
 } FakeAudioSink;
 
 typedef struct {
@@ -38,9 +40,47 @@ GType fake_audio_sink_get_type(void);
 G_DEFINE_TYPE(FakeAudioSink, fake_audio_sink, GST_TYPE_AUDIO_SINK)
 
 static gboolean fake_open(GstAudioSink *sink) {
-    (void) sink;
+    FakeAudioSink *self = (FakeAudioSink *) sink;
+    GstClock *clock = gst_object_ref_sink(g_object_new(GST_TYPE_SYSTEM_CLOCK, NULL));
+
+    GST_OBJECT_LOCK(self);
+    GstClock *old = self->clock;
+    self->clock = clock;
+    GST_OBJECT_UNLOCK(self);
+    if (old != NULL) {
+        gst_object_unref(old);
+    }
+
     g_atomic_int_inc(&g_opens);
     return TRUE;
+}
+
+static GstClock *fake_provide_clock(GstElement *element) {
+    FakeAudioSink *self = (FakeAudioSink *) element;
+    GstClock *clock;
+
+    GST_OBJECT_LOCK(self);
+    clock = self->clock != NULL ? gst_object_ref(self->clock) : NULL;
+    GST_OBJECT_UNLOCK(self);
+    return clock;
+}
+
+static GstStateChangeReturn fake_change_state(GstElement *element, GstStateChange transition) {
+    FakeAudioSink *self = (FakeAudioSink *) element;
+    GstStateChangeReturn ret = GST_ELEMENT_CLASS(fake_audio_sink_parent_class)->change_state(element, transition);
+
+    if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
+        GstClock *clock = fake_provide_clock(element);
+        if (clock != NULL) {
+            gst_element_post_message(element, gst_message_new_clock_lost(GST_OBJECT(self), clock));
+            gst_object_unref(clock);
+        }
+    }
+    return ret;
+}
+
+static GstClock *current_clock(GstElement *sink) {
+    return fake_provide_clock(sink);
 }
 
 static gboolean fake_close(GstAudioSink *sink) {
@@ -80,8 +120,18 @@ static void fake_reset(GstAudioSink *sink) {
     (void) sink;
 }
 
+static void fake_dispose(GObject *object) {
+    FakeAudioSink *self = (FakeAudioSink *) object;
+    if (self->clock != NULL) {
+        gst_object_unref(self->clock);
+        self->clock = NULL;
+    }
+    G_OBJECT_CLASS(fake_audio_sink_parent_class)->dispose(object);
+}
+
 static void fake_audio_sink_class_init(FakeAudioSinkClass *klass) {
     GstElementClass *element_class = GST_ELEMENT_CLASS(klass);
+    G_OBJECT_CLASS(klass)->dispose = fake_dispose;
     GstAudioSinkClass *sink_class = GST_AUDIO_SINK_CLASS(klass);
     static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE(
         "sink",
@@ -92,6 +142,8 @@ static void fake_audio_sink_class_init(FakeAudioSinkClass *klass) {
 
     gst_element_class_add_static_pad_template(element_class, &sink_template);
     gst_element_class_set_static_metadata(element_class, "Fake audio sink", "Sink/Audio", "Counts device opens", "Gizlet");
+    element_class->provide_clock = fake_provide_clock;
+    element_class->change_state = fake_change_state;
 
     sink_class->open = fake_open;
     sink_class->close = fake_close;
@@ -104,22 +156,28 @@ static void fake_audio_sink_class_init(FakeAudioSinkClass *klass) {
 
 static void fake_audio_sink_init(FakeAudioSink *self) {
     self->bytes_per_second = 0;
+    self->clock = NULL;
 }
 
 /*
  * Helpers
  */
 
-static bool wait_until(gint *counter, gint at_least, GstElement *pipeline) {
+/// Waits for @p counter to reach @p at_least, handling bus messages like the players do.
+static bool wait_until(gint *counter, gint at_least, GstElement *pipeline, struct gizlet_audio_player *player) {
     GstBus *bus = gst_element_get_bus(pipeline);
     bool reached = false;
 
     for (int i = 0; i < 300; i++) {
-        GstMessage *error = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
-        if (error != NULL) {
-            GError *err = NULL;
-            gst_message_parse_error(error, &err, NULL);
-            TEST_FAIL_MESSAGE(err != NULL ? err->message : "pipeline error");
+        GstMessage *msg;
+        while ((msg = gst_bus_pop(bus)) != NULL) {
+            if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+                GError *err = NULL;
+                gst_message_parse_error(msg, &err, NULL);
+                TEST_FAIL_MESSAGE(err != NULL ? err->message : "pipeline error");
+            }
+            gizlet_audio_player_on_bus_message(player, msg);
+            gst_message_unref(msg);
         }
         if (g_atomic_int_get(counter) >= at_least) {
             reached = true;
@@ -235,9 +293,8 @@ static void test_stream_volume_pipeline_uses_its_own_volume(void) {
     gst_object_unref(playbin);
 }
 
-static void test_output_reopens_device_of_playing_pipeline(void) {
-    GstElement *pipeline =
-        gst_parse_launch("audiotestsrc is-live=true samplesperbuffer=441 ! audioconvert ! fakeaudiosink_gizlet name=sink", NULL);
+static void check_reopen_while_playing(const char *description) {
+    GstElement *pipeline = gst_parse_launch(description, NULL);
     TEST_ASSERT_NOT_NULL(pipeline);
     struct gizlet_audio_player *player = gizlet_audio_player_new(pipeline);
 
@@ -245,23 +302,37 @@ static void test_output_reopens_device_of_playing_pipeline(void) {
     gizlet_audio_reopen_outputs();
     TEST_ASSERT_EQUAL_INT(0, g_atomic_int_get(&g_opens));
 
+    GstElement *sink = gst_bin_get_by_name(GST_BIN(pipeline), "sink");
+
     TEST_ASSERT_NOT_EQUAL(GST_STATE_CHANGE_FAILURE, gst_element_set_state(pipeline, GST_STATE_PLAYING));
-    TEST_ASSERT_TRUE(wait_until(&g_writes, 5, pipeline));
+    TEST_ASSERT_TRUE(wait_until(&g_writes, 5, pipeline, player));
     TEST_ASSERT_EQUAL_INT(1, g_atomic_int_get(&g_opens));
+    GstClock *first_clock = current_clock(sink);
+    GstClock *pipeline_clock = gst_element_get_clock(pipeline);
+    TEST_ASSERT_TRUE_MESSAGE(pipeline_clock == first_clock, "the audio sink should drive the pipeline");
+    gst_object_unref(pipeline_clock);
 
     gizlet_audio_reopen_outputs();
-    TEST_ASSERT_TRUE_MESSAGE(wait_until(&g_opens, 2, pipeline), "device was not reopened");
+    TEST_ASSERT_TRUE_MESSAGE(wait_until(&g_opens, 2, pipeline, player), "device was not reopened");
     TEST_ASSERT_EQUAL_INT(1, g_atomic_int_get(&g_closes));
 
     // Playback goes on on the reopened device and the pipeline gets back to PLAYING.
     gint writes = g_atomic_int_get(&g_writes);
-    TEST_ASSERT_TRUE_MESSAGE(wait_until(&g_writes, writes + 10, pipeline), "no audio after reopening");
+    TEST_ASSERT_TRUE_MESSAGE(wait_until(&g_writes, writes + 10, pipeline, player), "no audio after reopening");
     GstState state = GST_STATE_NULL;
     gst_element_get_state(pipeline, &state, NULL, 2 * GST_SECOND);
     TEST_ASSERT_EQUAL_INT(GST_STATE_PLAYING, state);
 
+    // The reopened sink came with a new clock, and the pipeline runs on it.
+    GstClock *second_clock = current_clock(sink);
+    TEST_ASSERT_TRUE(second_clock != first_clock);
+    pipeline_clock = gst_element_get_clock(pipeline);
+    TEST_ASSERT_TRUE_MESSAGE(pipeline_clock == second_clock, "the pipeline kept the lost clock");
+    gst_object_unref(pipeline_clock);
+    gst_object_unref(second_clock);
+    gst_object_unref(first_clock);
+
     // It still reaches the sink through the volume element.
-    GstElement *sink = gst_bin_get_by_name(GST_BIN(pipeline), "sink");
     GstElement *volume = upstream_of(sink);
     TEST_ASSERT_EQUAL_STRING("volume", GST_OBJECT_NAME(gst_element_get_factory(volume)));
 
@@ -270,6 +341,18 @@ static void test_output_reopens_device_of_playing_pipeline(void) {
     gst_object_unref(volume);
     gst_object_unref(sink);
     gst_object_unref(pipeline);
+}
+
+static void test_output_reopens_device_of_playing_pipeline(void) {
+    // The sink prerolls again, so the pipeline loses state and picks the new clock on its way back to PLAYING.
+    check_reopen_while_playing("audiotestsrc is-live=true samplesperbuffer=441 ! audioconvert ! fakeaudiosink_gizlet name=sink");
+}
+
+static void test_output_reopens_device_of_playing_pipeline_with_sync_sink(void) {
+    // No preroll, no lost state: only the CLOCK_LOST handling moves the pipeline to the new clock.
+    check_reopen_while_playing(
+        "audiotestsrc is-live=true samplesperbuffer=441 ! audioconvert ! fakeaudiosink_gizlet name=sink async=false"
+    );
 }
 
 static void test_output_reopens_device_of_ready_pipeline_right_away(void) {
@@ -306,6 +389,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_volume_element_is_inserted_and_multiplied);
     RUN_TEST(test_stream_volume_pipeline_uses_its_own_volume);
     RUN_TEST(test_output_reopens_device_of_playing_pipeline);
+    RUN_TEST(test_output_reopens_device_of_playing_pipeline_with_sync_sink);
     RUN_TEST(test_output_reopens_device_of_ready_pipeline_right_away);
     return UNITY_END();
 }

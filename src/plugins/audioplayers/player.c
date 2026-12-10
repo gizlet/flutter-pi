@@ -217,6 +217,10 @@ gboolean audio_player_on_bus_message(GstBus *bus, GstMessage *message, struct au
         case GST_MESSAGE_DURATION_CHANGED:
             audio_player_on_duration_update(data);
             break;
+        case GST_MESSAGE_CLOCK_LOST:
+            // Reopening the audio output (Gizlet `output`) can take the pipeline's clock with it.
+            gizlet_audio_player_on_bus_message(data->audio, message);
+            break;
         case GST_MESSAGE_ASYNC_DONE:
             if (!data->is_seek_completed) {
                 audio_player_on_seek_completed(data);

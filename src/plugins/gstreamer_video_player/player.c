@@ -84,6 +84,9 @@ struct gstplayer {
     /// The volume the app asked for (0..1).
     double volume;
 
+    /// Listens for the display coming back from Gizlet background mode.
+    struct listener *display_resumed_listener;
+
     char *video_uri;
     char *pipeline_description;
 
@@ -574,6 +577,11 @@ static void on_bus_message(struct gstplayer *player, GstMessage *msg) {
 
         case GST_MESSAGE_ASYNC_DONE: break;
 
+        case GST_MESSAGE_CLOCK_LOST:
+            // Reopening the audio output (Gizlet `output`) can take the pipeline's clock with it.
+            gizlet_audio_player_on_bus_message(player->audio, msg);
+            break;
+
         case GST_MESSAGE_LATENCY:
             LOG_DEBUG("gstreamer: redistributing latency\n");
             DEBUG_TRACE_BEGIN(player, "gst_bin_recalculate_latency");
@@ -870,6 +878,20 @@ static void present_video_sample(struct gstplayer *player, GstSample *sample) {
             }
         );
     }
+}
+
+static enum listener_return on_display_resumed(void *arg, void *userdata) {
+    struct gstplayer *player = userdata;
+    (void) arg;
+
+    // Frames that arrived in the background were kept but not shown. A paused or finished
+    // video gets no next frame, so show the newest one now (as overlay or texture).
+    GstSample *last = get_last_sample(player, NULL);
+    if (last != NULL) {
+        present_video_sample(player, last);
+        gst_sample_unref(last);
+    }
+    return kNoAction;
 }
 
 static GstFlowReturn on_appsink_new_preroll(GstAppSink *appsink, void *userdata) {
@@ -1307,6 +1329,8 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     atomic_init(&player->overlay_failed, false);
     player->last_sample = NULL;
     player->last_sample_was_overlay = false;
+    player->display_resumed_listener =
+        notifier_listen(flutterpi_get_display_resumed_notifier(flutterpi), on_display_resumed, NULL, player);
     return player;
 
     //fail_deinit_error_notifier:
@@ -1375,6 +1399,10 @@ struct gstplayer *gstplayer_new_from_pipeline(struct flutterpi *flutterpi, const
 
 void gstplayer_destroy(struct gstplayer *player) {
     LOG_DEBUG("gstplayer_destroy(%p)\n", player);
+    if (player->display_resumed_listener != NULL) {
+        notifier_unlisten(flutterpi_get_display_resumed_notifier(player->flutterpi), player->display_resumed_listener);
+        player->display_resumed_listener = NULL;
+    }
     notifier_deinit(&player->video_info_notifier);
     notifier_deinit(&player->buffering_state_notifier);
     notifier_deinit(&player->error_notifier);

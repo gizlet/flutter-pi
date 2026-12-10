@@ -49,6 +49,7 @@
 #include "keyboard.h"
 #include "locales.h"
 #include "modesetting.h"
+#include "notifier_listener.h"
 #include "pixel_format.h"
 #include "platformchannel.h"
 #include "pluginregistry.h"
@@ -275,6 +276,9 @@ struct flutterpi {
 
     /// True while the app is in the background on Gizlet OS (see flutterpi_suspend_display).
     atomic_bool display_suspended;
+
+    /// Notified on the platform thread after the display was taken back.
+    struct notifier display_resumed_notifier;
 };
 
 struct device_id_and_fd {
@@ -1101,11 +1105,19 @@ int flutterpi_resume_display(struct flutterpi *flutterpi) {
         }
     }
 
+    // Let video players show frames that arrived while in the background.
+    notifier_notify(&flutterpi->display_resumed_notifier, NULL);
+
     if (flutterpi->flutter.engine != NULL && flutterpi->flutter.procs.ScheduleFrame != NULL) {
         flutterpi->flutter.procs.ScheduleFrame(flutterpi->flutter.engine);
     }
 
     return 0;
+}
+
+struct notifier *flutterpi_get_display_resumed_notifier(struct flutterpi *flutterpi) {
+    ASSERT_NOT_NULL(flutterpi);
+    return &flutterpi->display_resumed_notifier;
 }
 
 bool flutterpi_is_display_suspended(struct flutterpi *flutterpi) {
@@ -2869,6 +2881,7 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     fpi->texture_registry = texture_registry;
     fpi->libseat = libseat;
     atomic_init(&fpi->display_suspended, false);
+    change_notifier_init(&fpi->display_resumed_notifier);
     return fpi;
 
 fail_destroy_texture_registry:
@@ -2951,6 +2964,7 @@ void flutterpi_destroy(struct flutterpi *flutterpi) {
     pthread_mutex_destroy(&flutterpi->event_loop_mutex);
     texture_registry_destroy(flutterpi->texture_registry);
     plugin_registry_destroy(flutterpi->plugin_registry);
+    notifier_deinit(&flutterpi->display_resumed_notifier);
     unload_flutter_engine_lib(flutterpi->flutter.engine_handle);
     user_input_destroy(flutterpi->user_input);
     compositor_unref(flutterpi->compositor);

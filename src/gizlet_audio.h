@@ -31,6 +31,15 @@ void gizlet_audio_player_destroy(struct gizlet_audio_player *player);
 /// The player's own volume (0..1, from the app). The pipeline plays at this times the music volume.
 void gizlet_audio_player_set_volume(struct gizlet_audio_player *player, double volume);
 
+/**
+ * @brief Call from the pipeline's bus handler, on the thread that owns the pipeline.
+ *
+ * Handles what reopening an audio sink can cause: when the sink provided the pipeline clock
+ * (autoaudiosink makes a new child, and with it a new clock), the pipeline posts CLOCK_LOST and
+ * has to go through PAUSED to PLAYING to select a new one.
+ */
+void gizlet_audio_player_on_bus_message(struct gizlet_audio_player *player, GstMessage *msg);
+
 /// The number of elements the volume is applied to (tests).
 unsigned int gizlet_audio_player_get_n_volume_targets(struct gizlet_audio_player *player);
 

@@ -261,6 +261,34 @@ void gizlet_audio_player_set_volume(struct gizlet_audio_player *player, double v
     pthread_mutex_unlock(&registry_lock);
 }
 
+void gizlet_audio_player_on_bus_message(struct gizlet_audio_player *player, GstMessage *msg) {
+    if (player == NULL || msg == NULL || GST_MESSAGE_TYPE(msg) != GST_MESSAGE_CLOCK_LOST) {
+        return;
+    }
+
+    GstState target = GST_STATE_TARGET(player->pipeline);
+    if (target != GST_STATE_PLAYING) {
+        // A new clock is selected anyway when the pipeline next goes to PLAYING.
+        return;
+    }
+
+    GstClock *lost = NULL;
+    gst_message_parse_clock_lost(msg, &lost);
+    GstClock *current = gst_element_get_clock(player->pipeline);
+    bool in_use = current != NULL && current == lost;
+    if (current != NULL) {
+        gst_object_unref(current);
+    }
+    if (!in_use) {
+        // Some other element's clock, not the one running the pipeline.
+        return;
+    }
+
+    LOG_DEBUG("Pipeline clock lost (audio sink reopened?), selecting a new one.\n");
+    gst_element_set_state(player->pipeline, GST_STATE_PAUSED);
+    gst_element_set_state(player->pipeline, GST_STATE_PLAYING);
+}
+
 unsigned int gizlet_audio_player_get_n_volume_targets(struct gizlet_audio_player *player) {
     return player != NULL ? player->volume_targets->len : 0;
 }

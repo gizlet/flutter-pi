@@ -204,6 +204,11 @@ int flutterpi_resume_display(struct flutterpi *flutterpi);
 
 bool flutterpi_is_display_suspended(struct flutterpi *flutterpi);
 
+struct notifier;
+
+/// Notified (with a NULL argument, on the platform thread) after @ref flutterpi_resume_display.
+struct notifier *flutterpi_get_display_resumed_notifier(struct flutterpi *flutterpi);
+
 bool flutterpi_has_gl_renderer(struct flutterpi *flutterpi);
 
 struct gl_renderer *flutterpi_get_gl_renderer(struct flutterpi *flutterpi);
