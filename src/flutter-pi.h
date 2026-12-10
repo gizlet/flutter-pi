@@ -190,6 +190,20 @@ void flutterpi_schedule_exit(struct flutterpi *flutterpi);
 
 struct gbm_device *flutterpi_get_gbm_device(struct flutterpi *flutterpi);
 
+/**
+ * @brief Gives the display and input to another process while the app keeps running (Gizlet OS
+ * background mode): drops DRM master, stops presenting and suspends libinput.
+ */
+int flutterpi_suspend_display(struct flutterpi *flutterpi);
+
+/**
+ * @brief Takes the display and input back after @ref flutterpi_suspend_display and presents the
+ * last frame with a full modeset.
+ */
+int flutterpi_resume_display(struct flutterpi *flutterpi);
+
+bool flutterpi_is_display_suspended(struct flutterpi *flutterpi);
+
 bool flutterpi_has_gl_renderer(struct flutterpi *flutterpi);
 
 struct gl_renderer *flutterpi_get_gl_renderer(struct flutterpi *flutterpi);

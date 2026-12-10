@@ -10,6 +10,7 @@
 #include <locale.h>
 #include <math.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -271,6 +272,9 @@ struct flutterpi {
     bool session_active;
 
     char *desired_videomode;
+
+    /// True while the app is in the background on Gizlet OS (see flutterpi_suspend_display).
+    atomic_bool display_suspended;
 };
 
 struct device_id_and_fd {
@@ -1036,6 +1040,77 @@ const char *flutterpi_get_asset_bundle_path(struct flutterpi *flutterpi) {
 /// TODO: Make this refcounted if we're gonna use it from multiple threads.
 struct gbm_device *flutterpi_get_gbm_device(struct flutterpi *flutterpi) {
     return drmdev_get_gbm_device(flutterpi->drmdev);
+}
+
+int flutterpi_suspend_display(struct flutterpi *flutterpi) {
+    int ok;
+
+    ASSERT_NOT_NULL(flutterpi);
+
+    if (atomic_load(&flutterpi->display_suspended)) {
+        return 0;
+    }
+
+    // Set first, so video players stop uploading frames nobody will see.
+    atomic_store(&flutterpi->display_suspended, true);
+
+    if (flutterpi->drmdev != NULL) {
+        ok = drmdev_drop_master(flutterpi->drmdev);
+        if (ok != 0) {
+            atomic_store(&flutterpi->display_suspended, false);
+            return ok;
+        }
+    }
+
+    if (flutterpi->user_input != NULL) {
+        user_input_suspend(flutterpi->user_input);
+    }
+
+    return 0;
+}
+
+int flutterpi_resume_display(struct flutterpi *flutterpi) {
+    struct window *window;
+    int ok;
+
+    ASSERT_NOT_NULL(flutterpi);
+
+    if (!atomic_load(&flutterpi->display_suspended)) {
+        return 0;
+    }
+
+    if (flutterpi->drmdev != NULL) {
+        ok = drmdev_set_master(flutterpi->drmdev);
+        if (ok != 0) {
+            return ok;
+        }
+    }
+
+    if (flutterpi->user_input != NULL) {
+        user_input_resume(flutterpi->user_input);
+    }
+
+    atomic_store(&flutterpi->display_suspended, false);
+
+    // Put the last frame back right away (with a full modeset) instead of waiting for Flutter's next one.
+    window = flutterpi_get_main_window(flutterpi);
+    if (window != NULL) {
+        ok = window_present_after_resume(window);
+        if (ok != 0) {
+            LOG_ERROR("Couldn't present the last frame after resuming the display: %s\n", strerror(ok));
+        }
+    }
+
+    if (flutterpi->flutter.engine != NULL && flutterpi->flutter.procs.ScheduleFrame != NULL) {
+        flutterpi->flutter.procs.ScheduleFrame(flutterpi->flutter.engine);
+    }
+
+    return 0;
+}
+
+bool flutterpi_is_display_suspended(struct flutterpi *flutterpi) {
+    ASSERT_NOT_NULL(flutterpi);
+    return atomic_load(&flutterpi->display_suspended);
 }
 
 bool flutterpi_has_gl_renderer(struct flutterpi *flutterpi) {
@@ -2793,6 +2868,7 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     fpi->plugin_registry = plugin_registry;
     fpi->texture_registry = texture_registry;
     fpi->libseat = libseat;
+    atomic_init(&fpi->display_suspended, false);
     return fpi;
 
 fail_destroy_texture_registry:

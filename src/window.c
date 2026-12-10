@@ -1572,6 +1572,35 @@ static int kms_window_push_composition(struct window *window, struct fl_layer_co
     return ok;
 }
 
+int window_present_after_resume(struct window *window) {
+    int ok = 0;
+
+    ASSERT_NOT_NULL(window);
+
+    if (window->push_composition != kms_window_push_composition) {
+        return 0;
+    }
+
+    window_lock(window);
+
+    // Whoever had the display meanwhile may have used the overlay plane. Show Flutter's last frame
+    // now; the video player puts its overlay back with its next frame.
+    window->kms.video_overlay_presenting = false;
+    window->kms.video_overlay_format = 0;
+    window->kms.video_overlay_src_size = VEC2I(0, 0);
+    window->kms.video_overlay_has_color_encoding = false;
+    window->kms.video_overlay_has_color_range = false;
+
+    if (window->composition != NULL) {
+        struct fl_layer_composition *composition = fl_layer_composition_ref(window->composition);
+        ok = kms_window_push_composition_locked(window, composition);
+        fl_layer_composition_unref(composition);
+    }
+
+    window_unlock(window);
+    return ok;
+}
+
 static bool count_modifiers_for_pixel_format(
     UNUSED struct drm_plane *plane,
     UNUSED int index,

@@ -175,6 +175,13 @@ struct drmdev *window_get_drmdev(struct window *window);
 
 bool window_supports_video_overlay(struct window *window);
 
+/**
+ * @brief Presents the last frame again after the display was taken back (KMS windows only).
+ *
+ * Clears the video overlay state, since another process may have used the plane meanwhile.
+ */
+int window_present_after_resume(struct window *window);
+
 void window_set_video_overlay_owner(struct window *window, void *owner, bool active);
 
 /**

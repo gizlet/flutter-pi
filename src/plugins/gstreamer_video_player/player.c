@@ -16,6 +16,7 @@
 #include <sys/eventfd.h>
 
 #include "flutter-pi.h"
+#include "gizlet_audio.h"
 #include "gizlet_perf.h"
 #include "notifier_listener.h"
 #include "platformchannel.h"
@@ -76,6 +77,12 @@ struct gstplayer {
 
     struct flutterpi *flutterpi;
     void *userdata;
+
+    /// The pipeline's entry in the Gizlet audio registry (music volume, output changes).
+    struct gizlet_audio_player *audio;
+
+    /// The volume the app asked for (0..1).
+    double volume;
 
     char *video_uri;
     char *pipeline_description;
@@ -830,6 +837,12 @@ static void mark_last_sample_overlay_state(struct gstplayer *player, GstSample *
 static void present_video_sample(struct gstplayer *player, GstSample *sample) {
     const GstVideoInfo *info = player->has_gst_info ? &player->gst_info : NULL;
 
+    if (flutterpi_is_display_suspended(player->flutterpi)) {
+        // In the background nothing is shown: skip the upload (and the redraw it would trigger).
+        set_last_sample(player, sample, false);
+        return;
+    }
+
     if (atomic_load(&player->fullscreen_overlay) && !atomic_load(&player->overlay_failed)) {
         struct window *window = flutterpi_get_main_window(player->flutterpi);
         if (window != NULL) {
@@ -1064,6 +1077,10 @@ static int init(struct gstplayer *player, bool force_sw_decoders) {
         }
     }
 
+    // Register before the pipeline leaves NULL, so the music volume can be put in front of its audio sinks.
+    player->audio = gizlet_audio_player_new(pipeline);
+    gizlet_audio_player_set_volume(player->audio, player->volume);
+
     gst_base_sink_set_max_lateness(GST_BASE_SINK(sink), 20 * GST_MSECOND);
     gst_base_sink_set_qos_enabled(GST_BASE_SINK(sink), TRUE);
     gst_base_sink_set_sync(GST_BASE_SINK(sink), TRUE);
@@ -1178,6 +1195,10 @@ static void maybe_deinit(struct gstplayer *player) {
         gst_object_unref(GST_OBJECT(player->bus));
         player->bus = NULL;
     }
+    if (player->audio != NULL) {
+        gizlet_audio_player_destroy(player->audio);
+        player->audio = NULL;
+    }
     if (player->pipeline != NULL) {
         gst_element_set_state(GST_ELEMENT(player->pipeline), GST_STATE_READY);
         gst_element_set_state(GST_ELEMENT(player->pipeline), GST_STATE_NULL);
@@ -1252,6 +1273,8 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
 
     player->flutterpi = flutterpi;
     player->userdata = userdata;
+    player->audio = NULL;
+    player->volume = 1.0;
     player->video_uri = uri_owned;
     player->pipeline_description = pipeline_descr_owned;
     player->headers = gst_headers;
@@ -1414,10 +1437,10 @@ int gstplayer_set_looping(struct gstplayer *player, bool looping) {
 }
 
 int gstplayer_set_volume(struct gstplayer *player, double volume) {
-    (void) player;
-    (void) volume;
     LOG_DEBUG("gstplayer_set_volume(%f)\n", volume);
-    /// TODO: Implement
+    player->volume = volume;
+    // Applies volume x the system's music volume to the pipeline's audio sinks.
+    gizlet_audio_player_set_volume(player->audio, volume);
     return 0;
 }
 

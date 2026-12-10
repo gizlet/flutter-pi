@@ -9,6 +9,7 @@
 #include <gst/gstsegment.h>
 
 #include "flutter-pi.h"
+#include "gizlet_audio.h"
 #include "platformchannel.h"
 #include "plugins/audioplayers.h"
 #include "util/asserts.h"
@@ -18,6 +19,9 @@ struct audio_player {
     GstElement *source;
     GstElement *playbin;
     GstBus *bus;
+
+    /// The playbin's entry in the Gizlet audio registry (music volume, output changes).
+    struct gizlet_audio_player *audio;
 
     GstElement *panorama;
     GstElement *audiobin;
@@ -129,6 +133,8 @@ struct audio_player *audio_player_new(char *player_id, char *channel) {
 
     g_signal_connect(self->playbin, "source-setup", G_CALLBACK(audio_player_source_setup), &self->source);
 
+    self->audio = gizlet_audio_player_new(self->playbin);
+
     self->bus = gst_element_get_bus(self->playbin);
 
     gst_bus_get_pollfd(self->bus, &fd);
@@ -159,6 +165,9 @@ deinit_player_id:
     free(self->player_id);
 
 deinit_player:
+    gizlet_audio_player_destroy(self->audio);
+    self->audio = NULL;
+
     gst_object_unref(self->bus);
 
     if (self->panorama != NULL) {
@@ -456,6 +465,9 @@ void audio_player_destroy(struct audio_player *self) {
     gst_object_unref(self->bus);
     self->bus = NULL;
 
+    gizlet_audio_player_destroy(self->audio);
+    self->audio = NULL;
+
     if (self->panorama != NULL) {
         gst_element_set_state(self->audiobin, GST_STATE_NULL);
 
@@ -517,7 +529,8 @@ void audio_player_set_volume(struct audio_player *self, double volume) {
     } else if (volume < 0) {
         volume = 0;
     }
-    g_object_set(G_OBJECT(self->playbin), "volume", volume, NULL);
+    // Plays at volume x the system's music volume.
+    gizlet_audio_player_set_volume(self->audio, volume);
 }
 
 void audio_player_set_balance(struct audio_player *self, double balance) {

@@ -770,6 +770,23 @@ void drmdev_suspend(struct drmdev *drmdev);
 
 int drmdev_resume(struct drmdev *drmdev);
 
+/**
+ * @brief Gives the display to another process: drops queued frames, waits for in-flight page
+ * flips and calls drmDropMaster on the device fd, which stays open (GBM and EGL keep working).
+ *
+ * Until @ref drmdev_set_master, nothing touches KMS: presents are dropped, commits and tests
+ * fail with EBUSY and cursor moves are ignored.
+ */
+int drmdev_drop_master(struct drmdev *drmdev);
+
+/**
+ * @brief Takes the display back with drmSetMaster. The next commit uploads the mode again and
+ * disables planes another process left on our CRTC, i.e. it is a full modeset.
+ */
+int drmdev_set_master(struct drmdev *drmdev);
+
+bool drmdev_is_master_dropped(struct drmdev *drmdev);
+
 int drmdev_move_cursor(struct drmdev *drmdev, uint32_t crtc_id, struct vec2i pos);
 
 static inline double mode_get_vrefresh(const drmModeModeInfo *mode) {

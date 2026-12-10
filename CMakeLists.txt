@@ -40,6 +40,7 @@ option(BUILD_SENTRY_PLUGIN "Include the sentry plugin in the finished binary. Al
 
 option(BUILD_CHARSET_CONVERTER_PLUGIN "Include the charset converter plugin in the finished binary." OFF)
 option(BUILD_GIZLET_INPUT_PLUGIN "Include the gizlet/input gamepad plugin in the finished binary." OFF)
+option(BUILD_GIZLET_APP_PLUGIN "Include the Gizlet OS app.sock plugin (lifecycle, background mode, gizlet/media channels) in the finished binary." ON)
 set(GIZLET_DEVICE_INPUT_LIB "" CACHE FILEPATH "Path to libgizlet_device_input.a for BUILD_GIZLET_INPUT_PLUGIN.")
 set(GIZLET_DEVICE_INPUT_INCLUDE_DIR "" CACHE PATH "Include directory containing gizlet_device_input.h.")
 option(ENABLE_OPENGL "Build with EGL/OpenGL rendering support." ON)
@@ -147,6 +148,7 @@ add_library(
   src/tracer.c
   src/dmabuf_surface.c
   src/frame_scheduler.c
+  src/gizlet_app_client.c
   src/gizlet_config.c
   src/gizlet_perf.c
   src/window.c
@@ -341,6 +343,7 @@ if (BUILD_GSTREAMER_VIDEO_PLAYER_PLUGIN)
         src/plugins/gstreamer_video_player/player.c
         src/plugins/gstreamer_video_player/frame.c
       )
+      set(HAVE_GSTREAMER_VIDEO_PLAYER ON)
       target_link_libraries(flutterpi_module PUBLIC
         PkgConfig::LIBGSTREAMER
         PkgConfig::LIBGSTREAMER_PLUGINS_BASE
@@ -370,6 +373,7 @@ if (BUILD_GSTREAMER_AUDIO_PLAYER_PLUGIN)
       src/plugins/audioplayers/plugin.c
       src/plugins/audioplayers/player.c
     )
+    set(HAVE_GSTREAMER_AUDIO_PLAYER ON)
     target_link_libraries(flutterpi_module PUBLIC
       PkgConfig::LIBGSTREAMER
       PkgConfig::LIBGSTREAMER_APP
@@ -379,6 +383,16 @@ if (BUILD_GSTREAMER_AUDIO_PLAYER_PLUGIN)
     message(NOTICE "Couldn't find gstreamer libraries. Gstreamer audio player plugin won't be build.")
   endif()
 endif()
+
+# Gizlet audio registry: the system's music volume and output changes for every GStreamer player.
+set(HAVE_GIZLET_AUDIO OFF)
+if (HAVE_GSTREAMER_VIDEO_PLAYER OR HAVE_GSTREAMER_AUDIO_PLAYER)
+  pkg_check_modules(LIBGSTREAMER_AUDIO REQUIRED IMPORTED_TARGET gstreamer-audio-1.0)
+  target_sources(flutterpi_module PRIVATE src/gizlet_audio.c)
+  target_link_libraries(flutterpi_module PUBLIC PkgConfig::LIBGSTREAMER_AUDIO)
+  set(HAVE_GIZLET_AUDIO ON)
+endif()
+message(STATUS "Gizlet audio ........... ${HAVE_GIZLET_AUDIO}")
 
 if (BUILD_CHARSET_CONVERTER_PLUGIN)
   target_sources(flutterpi_module PRIVATE src/plugins/charset_converter.c)
@@ -396,6 +410,11 @@ if (BUILD_GIZLET_INPUT_PLUGIN)
   target_link_libraries(flutterpi_module PUBLIC "${GIZLET_DEVICE_INPUT_LIB}")
 endif()
 message(STATUS "Gizlet input plugin .... ${BUILD_GIZLET_INPUT_PLUGIN}")
+
+if (BUILD_GIZLET_APP_PLUGIN)
+  target_sources(flutterpi_module PRIVATE src/plugins/gizlet_app.c)
+endif()
+message(STATUS "Gizlet app plugin ...... ${BUILD_GIZLET_APP_PLUGIN}")
 
 # Sentry Plugin
 set(HAVE_BUNDLED_CRASHPAD_HANDLER OFF)
