@@ -842,9 +842,7 @@ static void mark_last_sample_overlay_state(struct gstplayer *player, GstSample *
     unlock(player);
 }
 
-static void present_video_sample(struct gstplayer *player, GstSample *sample) {
-    const GstVideoInfo *info = player->has_gst_info ? &player->gst_info : NULL;
-
+static void present_video_sample_with_info(struct gstplayer *player, GstSample *sample, const GstVideoInfo *info) {
     if (flutterpi_is_display_suspended(player->flutterpi)) {
         // In the background nothing is shown: skip the upload (and the redraw it would trigger).
         set_last_sample(player, sample, false);
@@ -880,6 +878,10 @@ static void present_video_sample(struct gstplayer *player, GstSample *sample) {
     }
 }
 
+static void present_video_sample(struct gstplayer *player, GstSample *sample) {
+    present_video_sample_with_info(player, sample, player->has_gst_info ? &player->gst_info : NULL);
+}
+
 static enum listener_return on_display_resumed(void *arg, void *userdata) {
     struct gstplayer *player = userdata;
     (void) arg;
@@ -888,7 +890,12 @@ static enum listener_return on_display_resumed(void *arg, void *userdata) {
     // video gets no next frame, so show the newest one now (as overlay or texture).
     GstSample *last = get_last_sample(player, NULL);
     if (last != NULL) {
-        present_video_sample(player, last);
+        // This runs on the platform thread; take the layout from the sample itself, since the
+        // streaming thread may be replacing player->gst_info for new caps right now.
+        GstVideoInfo info;
+        GstCaps *caps = gst_sample_get_caps(last);
+        bool has_info = caps != NULL && gst_video_info_from_caps(&info, caps);
+        present_video_sample_with_info(player, last, has_info ? &info : NULL);
         gst_sample_unref(last);
     }
     return kNoAction;
