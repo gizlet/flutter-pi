@@ -390,6 +390,15 @@ static void test_client_session_roundtrip_with_fake_server(void) {
     TEST_ASSERT_EQUAL_STRING("title 深夜新闻\nartist \ncurrent 2\nstate paused 12.5\n", server.buf);
     fake_server_clear(&server);
 
+    // A track of unknown length clears the last one's, once; a known one sets it again.
+    gizlet_app_client_set_info(client, "深夜新闻", NULL, NULL, "/data/art/1.png", NAN);
+    gizlet_app_client_set_info(client, "深夜新闻", NULL, NULL, "/data/art/1.png", -1.0);
+    gizlet_app_client_set_info(client, "深夜新闻", NULL, NULL, "/data/art/1.png", 0.0);
+    gizlet_app_client_set_state(client, GIZLET_APP_MEDIA_PAUSED, 20.0);
+    fake_server_expect(&server, "state paused 20\n");
+    TEST_ASSERT_EQUAL_STRING("duration \nduration 0\nstate paused 20\n", server.buf);
+    fake_server_clear(&server);
+
     // Newlines and tabs can't break the protocol; long text is cut at a character boundary.
     char long_title[400];
     strcpy(long_title, "a\nb");
