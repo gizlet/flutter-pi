@@ -180,7 +180,8 @@ void gizlet_app_client_set_actions(struct gizlet_app_client *client, unsigned in
 /**
  * @brief Track info. NULL or "" clears a field.
  *
- * @param duration seconds; 0 = live stream; NaN or < 0 = unknown (not sent).
+ * @param duration seconds; 0 = live stream; NaN or < 0 = unknown, which clears a
+ *                 length sent before (`duration` alone).
  */
 void gizlet_app_client_set_info(
     struct gizlet_app_client *client,

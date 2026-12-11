@@ -879,6 +879,12 @@ void gizlet_app_client_set_info(
                 queue_duration(client);
             }
         }
+    } else if (client->has_duration) {
+        // Unknown for this track: `duration` alone clears the last track's length.
+        client->has_duration = false;
+        if (client->fd >= 0) {
+            queue_line(client, "duration", "");
+        }
     }
 
     flush_if_connected(client);
